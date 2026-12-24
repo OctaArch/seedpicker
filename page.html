@@ -52,7 +52,7 @@ button:disabled { background: var(--fill); color: var(--soft); cursor: default; 
 /* the one sentence */
 main { max-width: calc(1240px + 2 * var(--side)); margin: 0 auto; padding: 0 var(--side) 96px; }
 #strip { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px 32px; padding: 52px 0 40px; font-size: 44px; line-height: 1.1; font-weight: 650; letter-spacing: -.028em; text-wrap: balance; }
-#strip small { display: block; max-width: 72ch; margin-top: 12px; font-size: 18px; line-height: 1.45; font-weight: 400; letter-spacing: 0; color: var(--soft); text-wrap: pretty; }
+#strip small { display: block; max-width: 72ch; margin-top: 12px; font-size: 18px; line-height: 1.45; font-weight: 400; letter-spacing: 0; color: var(--soft); text-wrap: pretty; overflow-wrap: anywhere; }
 #strip b { font: inherit; }
 #strip.note b::before, #strip.off b::before { content: ""; display: inline-block; width: .3em; height: .3em; margin-right: .32em; border-radius: 50%; background: var(--warn); vertical-align: .16em; }
 #strip.off b::before { background: var(--edge); }
@@ -177,7 +177,7 @@ dialog::backdrop { background: rgb(0 0 0 / .62); }
 .copy strong { font-weight: 600; }
 .copy .say strong { font-size: 19px; letter-spacing: -.01em; }
 .stuck .say strong, .stuck summary .ready, .warn .say strong { color: var(--warn); }
-.copy .ready { grid-column: 1; font-size: 15px; color: var(--soft); }
+.copy .ready { grid-column: 1; font-size: 15px; color: var(--soft); overflow-wrap: anywhere; }
 .copy .bar { grid-column: 1 / -1; margin-top: 8px; }
 .copy svg { grid-column: 2; grid-row: 1 / span 2; color: var(--soft); transition: rotate .3s var(--ease); }
 .copy[open] svg { rotate: 180deg; }
@@ -287,7 +287,8 @@ const h = (tag, props, ...kids) => {
 const icon = d => { const t = document.createElement("template"); t.innerHTML = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`; return t.content.firstChild; };
 
 let now = null, earlier = null, lost = false, away = false, tab = "now", only = "all", shown = 60, allLooking = false, allLangs = false, sure = null, opened = null;
-const open = new Set(), asked = new Map();  // opened copies, and buttons already pressed
+const open = new Set(), asked = new Map();  // opened copies, and when a button was pressed
+const pressed = key => Date.now() - asked.get(key) < 3e5;  // after five minutes it did not work, so it can be pressed again
 
 // ------------------------------------------------------------ words
 const n = (x, one, many = one + "s") => `${x} ${x === 1 ? one : many}`;
@@ -322,8 +323,9 @@ const percent = d => ["blocked", "finishing"].includes(d.state) ? 100 : d.size ?
 function describe(d) {  // -> [short words, 0 a time / 1 a state / 2 worth a look, the sentence]
   const pct = Math.floor(percent(d)), left = d.ready ? (Date.parse(d.ready) - Date.now()) / 6e4 : 0;
   if (d.state === "failed") return ["Needs your help", 2, FAILED];
-  if (d.state === "blocked") return ["Needs your help", 2, `It is downloaded, but ${appName(d.app)} cannot tell what it is. Open ${appName(d.app)}, then Activity, to add it by hand.`];
+  if (d.state === "blocked") return ["Needs your help", 2, `It is downloaded, but ${appName(d.app)} could not add it${d.says ? `: "${d.says}"` : "."} Open ${appName(d.app)}, then Activity, to add it by hand, or try a different one here.`];
   if (isStuck(d)) {
+    if (d.only) return ["Stuck", 2, "There is no other copy yet, so this one stays. It keeps looking."];
     const limit = now.settings.STUCK_HOURS;
     return ["Stuck", 2, d.still >= limit * 60 ? "Gets swapped in the next round." : `Gets swapped in about ${lasting(limit * 60 - d.still)}.`];
   }
@@ -424,16 +426,16 @@ function sentence() {
     + (/[a-z]$/i.test(location.hostname) ? `, or start SeedPicker with PAGE_HOST set to ${location.hostname}.` : "."), "note"];
   if (lost) return ["SeedPicker is not answering", "This page keeps trying. If it stays like this, check that the app is running.", "off"];
   if (!now) return ["Reading your downloads"];
-  const s = now.settings, d = now.downloads, blocked = d.filter(x => x.state === "blocked" || x.state === "failed"), stuck = d.filter(isStuck).length;
+  const s = now.settings, d = now.downloads, blocked = d.filter(x => x.state === "blocked" || x.state === "failed"), stuck = d.filter(x => isStuck(x) && !x.only).length;
   const swapped = (earlier?.downloads || []).filter(x => x.result === "stalled" && Date.now() - Date.parse(x.end) < 864e5).length;
   const rest = now.resting && !s.PAUSED ? "A search site asked for a break, so new searches wait up to an hour. " : now.dry_run ? "Test mode is on: nothing is really downloaded or deleted. " : now.low_disk ? "The disk is nearly full, so better copies have to wait. "
     : now.no_bin.length ? `Better copies wait until ${list(now.no_bin.map(appName))} ${now.no_bin.length > 1 ? "have" : "has"} a recycling bin for the old files. It is in the settings there, under Media Management, once you press Show Advanced. ` : "";
   if (s.PAUSED) return ["SeedPicker is paused", "Running downloads continue, but nothing is searched, picked or swapped.", "off", h("button", { onclick: () => set({ PAUSED: false }, "Running again") }, "Start again")];
-  if (!library()) return ["Connect your apps to begin", "SeedPicker finds them by itself. From then on it chooses the copies instead of Radarr and Sonarr, and qBittorrent may run more downloads at once.", "",
+  if (!library()) return ["Connect your apps to begin", "SeedPicker finds them by itself. From then on it chooses the copies instead of Radarr and Sonarr, only torrents and nothing from Usenet. qBittorrent may download and share more at once.", "",
     !wire && h("button", { onclick: e => connectAll(e.currentTarget) }, "Connect my apps")];
   if (now.down.length) return [`${list(now.down.map(appName))} ${now.down.length > 1 ? "are" : "is"} not answering`, `${now.down.includes("sonarr") ? now.down.length > 1 ? "Films and shows are" : "Shows are" : "Films are"} missing from this page until then. If it stays like this, check that ${now.down.length > 1 ? "they are" : appName(now.down[0]) + " is"} running.`, "note"];
   if (!now.connected.includes("qbit")) return ["qBittorrent is not connected", "Until it is, stuck downloads are left alone.", "note", tab === "now" && h("button", { onclick: () => { location.hash = "settings"; } }, "Open Settings")];
-  if (now.offline) return ["qBittorrent is not answering", "Downloads are left alone until it is back.", "note"];
+  if (now.offline) return ["qBittorrent has no connection right now", "It is off, or it cannot reach anybody. Downloads are left alone until it is back.", "note"];
   if (blocked.length) return [`${blocked.length === 1 ? noYear(blocked[0].title) + " needs" : n(blocked.length, "download") + " need"} your help`, (blocked.length === 1 || blocked.every(x => x.state === "failed") ? describe(blocked[0])[2] + " " : "") + rest, "note"];
   if (!d.length) return ["Nothing to download right now", rest || "Ask for a film or a show in Seerr, or wait for a new episode, and it appears here."];
   const next = inOrder().find(x => !describe(x)[1]);
@@ -489,13 +491,14 @@ function drawNow() {
   return nowView;
 }
 function looking([key, g]) {
-  const x = g[0], name = noYear(x.title.replace(/ S\d+$/, "")), tries = Math.max(...g.map(y => y.tries)), busy = asked.get(key) === tries;
-  const seasons = x.season === null ? "" : `Season${g.length > 1 ? "s" : ""} ${list(g.map(y => y.season).sort((a, b) => a - b))}. `;
+  const x = g[0], name = noYear(x.title.replace(/ S\d+$/, "")), tries = Math.max(...g.map(y => y.tries)), press = key + Math.max(...g.map(y => y.next)), busy = pressed(press);  // the next try moves once it has searched
+  const some = g.map(y => y.season).filter(Boolean).sort((a, b) => a - b);  // season 0 holds the specials
+  const seasons = x.season === null ? "" : some.length ? `Season${some.length > 1 ? "s" : ""} ${list(some.length < g.length ? [...some, "specials"] : some)}. ` : "Specials. ";
   return h("article.line", null, art(x), h("div", null, h("h3", null, name),
       h("p", null, `${seasons}${now.settings.PAUSED ? "Paused" : `Next try ${when(x.next * 1000)}`}, ${n(tries, "try", "tries")} so far.`)),
     h("button.quiet", { disabled: busy, "data-f": key, "aria-label": `Search again for ${name}`, onclick: async () => {
       const sent = await Promise.all(g.map(y => post({ do: "search", app: y.app, id: y.id, season: y.season })));
-      if (sent.every(Boolean)) { asked.set(key, tries); say(`Searching for ${name}`); }
+      if (sent.every(Boolean)) { asked.set(press, Date.now()); say(`Searching for ${name}`); }
       draw();
     } }, busy ? "Searching" : "Search again"));
 }
@@ -521,11 +524,11 @@ function drawSheet() {
   $("sheet").dataset.of = opened;
 }
 function copy(d, alone) {
-  const key = d.app + d.download, [words, kind, text] = describe(d), busy = asked.has(key), cls = isStuck(d) ? ".stuck" : kind === 2 ? ".warn" : "";
+  const key = d.app + d.download, [words, kind, text] = describe(d), busy = pressed(key), cls = isStuck(d) ? ".stuck" : kind === 2 ? ".warn" : "";
   const act = busy ? h("p", null, "Swapping it. This can take a minute.")
     : sure === key ? [h("p", null, "This copy is deleted and never picked again. Go ahead?"),
         h("button.quiet", { "data-f": key + "no", onclick: () => { sure = null; draw(key + "try"); } }, "Keep it"),
-        h("button", { "data-f": key + "yes", onclick: async () => { sure = null; if (await post({ do: "swap", app: d.app, download: d.download })) { asked.set(key, 1); say("Looking for a different one"); } draw("close"); } }, "Yes, swap it")]
+        h("button", { "data-f": key + "yes", onclick: async () => { sure = null; if (await post({ do: "swap", app: d.app, download: d.download })) { asked.set(key, Date.now()); say("Looking for a different one"); } draw("close"); } }, "Yes, swap it")]
     : h("button.quiet", { "data-f": key + "try", onclick: () => { sure = key; draw(key + "no"); } }, "Try a different one");
   const line = h("i"), bar = h(".bar", { "aria-hidden": "true" }, line); fill(line, percent(d));
   const more = h(".more", null, h("dl", null,
@@ -582,9 +585,9 @@ function choice(key, label, words) {
   return h("select", { "data-f": key, "aria-label": label, onchange: e => set({ [key]: Number(e.target.value) }) }, all.map(x => h("option", { value: x, selected: x === v }, words(x))));
 }
 const WIRES = {  // what it does, its usual port, where its key is, that page, what else connecting changes
-  radarr: ["Radarr", "Looks after your films.", 7878, "In Radarr it is under Settings, General.", "/settings/general", "Radarr stops picking copies by itself, so SeedPicker makes every choice."],
-  sonarr: ["Sonarr", "Looks after your shows.", 8989, "In Sonarr it is under Settings, General.", "/settings/general", "Sonarr stops picking copies by itself, so SeedPicker makes every choice."],
-  qbit: ["qBittorrent", "Does the downloading.", 8080, "Only when qBittorrent asks for a login. It is in its options, under WebUI.", "/", "qBittorrent gets room for at least 24 downloads at once, so stuck ones do not hold up the rest."],
+  radarr: ["Radarr", "Looks after your films.", 7878, "In Radarr it is under Settings, General.", "/settings/general", "Radarr stops picking copies by itself, so SeedPicker makes every choice. It only picks torrents: nothing new comes from Usenet."],
+  sonarr: ["Sonarr", "Looks after your shows.", 8989, "In Sonarr it is under Settings, General.", "/settings/general", "Sonarr stops picking copies by itself, so SeedPicker makes every choice. It only picks torrents: nothing new comes from Usenet."],
+  qbit: ["qBittorrent", "Does the downloading.", 8080, "Only when qBittorrent asks for a login. It is in its options, under WebUI.", "/", "qBittorrent gets room for at least 24 downloads at once, so stuck ones do not hold up the rest, and no limit on how many it shares at once. Its speed limits stay."],
   seerr: ["Seerr", "Where people ask for films and shows.", 5055, "In Seerr it is under Settings, General.", "/settings/main", "Seerr passes every approved request on to SeedPicker and leaves the searching to it."] };
 let links = null, wire = null;  // how each is doing, and the one being filled in
 const wires = h(".panel");  // one element for good: what is being typed survives a redraw
@@ -671,9 +674,9 @@ function drawSettings() {
         h(".sub", null, "A copy is poor when it is below", choice("POOR_BELOW", "A copy is poor when it is below", x => ({ 480: "DVD quality (480p)", 720: "HD (720p)", 1080: "Full HD (1080p)" })[x] || `${x}p`),
           "Only while the disk has at least", choice("MIN_FREE_GB", "Only while the disk has at least", x => `${x >= 1000 ? x / 1000 + " TB" : x + " GB"} free`)))),
     group("Waiting and tidying up",
-      setting("When should a stuck download be swapped?", "If it has hardly moved for this long, it is deleted and another copy is picked.", choice("STUCK_HOURS", "When should a stuck download be swapped?", x => `After ${hours(x)}`)),
+      setting("When should a stuck download be swapped?", "If it has hardly moved for this long, it is deleted and another copy is picked. When there is no other copy, it stays.", choice("STUCK_HOURS", "When should a stuck download be swapped?", x => `After ${hours(x)}`)),
       setting("When should it try again?", "For something it could not find. It waits longer after every try, up to a day. New episodes are tried every hour.", choice("SWEEP_HOURS", "When should it try again?", x => `First after ${hours(x)}`)),
-      setting("When should a finished download be deleted?", "Until then, other people can copy it from you. The copy in your library always stays.", choice("SHARE_DAYS", "When should a finished download be deleted?", x => x ? `After sharing it for ${n(x, "day")}` : "Never, keep sharing it"))),
+      setting("When should a finished download be deleted?", "Until then, other people can copy it from you. The copy in your library always stays. Torrents you added to qBittorrent yourself stop being shared then too, but are not deleted.", choice("SHARE_DAYS", "When should a finished download be deleted?", x => x ? `After sharing it for ${n(x, "day")}` : "Never, keep sharing it"))),
     group("This page",
       setting("Keep this page dark?", "This is remembered for the browser you are using now.",
         toggle("Keep this page dark?", "look", !light(), "Yes", "No", on => { smooth("look", () => document.documentElement.classList.toggle("light", !on)); localStorage.look = on ? "dark" : "light"; }))));

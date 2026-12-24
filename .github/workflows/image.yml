@@ -31,7 +31,7 @@ jobs:
         # provenance would attach everything GitHub knows about the push to the public image, private details too
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx build --provenance=false --push --platform linux/amd64,linux/arm64 -t ghcr.io/octaarch/seedpicker:latest .
+          docker buildx build --provenance=false --push --platform linux/amd64,linux/arm64 -t ghcr.io/octaarch/seedpicker:latest -t ghcr.io/octaarch/seedpicker:$(date -u +%F) .  # the date is there to go back to
       - name: Nothing about the push may be attached to the image
         run: |
           docker buildx imagetools inspect --raw ghcr.io/octaarch/seedpicker:latest > made.json

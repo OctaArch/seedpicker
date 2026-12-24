@@ -93,8 +93,8 @@ assert p.clean("Ходячие мертвецы") != p.clean("進撃の巨人")
 
 # --- upgrade rejections
 have = rel("x", 5, 2, rejections=["Existing file meets cutoff: Bluray-480p"])
-assert p.choose([have])[0] is None and p.choose([have], upgrading=True)[0]
-assert p.choose([rel("y", 5, 2, rejections=["Existing file meets cutoff", "Release is blocklisted"])], upgrading=True)[0] is None
+assert p.choose([have])[0] is None and p.choose([have], fine="Existing file")[0]
+assert p.choose([rel("y", 5, 2, rejections=["Existing file meets cutoff", "Release is blocklisted"])], fine="Existing file")[0] is None
 assert p.better(rel("n", 1, 1, 720), file(res=480), "English")
 assert not p.better(rel("n", 1, 1, 480), file(res=720, audio="fre"), "English")
 assert p.better(rel("n", 1, 1, 480), file(res=480, audio="fre"), "English")
@@ -108,13 +108,18 @@ def q(id, left, size=10 * G, status="downloading", **kw):
 
 fine = {"speed": 9e6, "limit": 0, "failed": set()}
 real_client, qbit = p.client, fine
-p.client = lambda: qbit
+p.client = lambda busy=True: qbit
+real_only, p.only_copy = p.only_copy, lambda *a: False  # there is another copy, except in the test about that
+def stuck_round(downloads):
+    data.update({(a, "/api/v3/queue"): {"records": [r for k, recs in downloads.items() if k[0] == a for r in recs]} for a in ("radarr", "sonarr")})
+    p.replace_stuck(downloads)
+    for j in [p.jobs.get() for _ in range(p.jobs.qsize())]: p.run_job(j) if j[2] == "stuck" else p.jobs.put(j)
 def stuck_run(recs, marks, hours=1.1, checked=(), app="radarr", unseen=600):
     reset()
     old = time.time() - hours * 3600
     p.save_state({"searched": {"radarr:1": dict(last=old, n=1)}, "checked": {k: 5 for k in checked},
                   "downloads": {"%s:%s" % (app, k): {"left": l, "since": old, "seen": time.time() - unseen} for k, l in marks.items()}})
-    p.replace_stuck({(app, r["downloadId"]): [r] for r in recs})
+    stuck_round({(app, r["downloadId"]): [r] for r in recs})
 def queued(): return [p.jobs.get()[2:5] for _ in range(p.jobs.qsize())]
 
 both = [q(1, 5 * G, movieId=1), q(2, 5 * G, movieId=2)]
@@ -127,7 +132,7 @@ stuck_run(both, {"D1": 5 * G, "D2": 5 * G}, hours=8, unseen=8 * 3600); assert no
 qbit = None
 stuck_run(both, {"D1": 5 * G, "D2": 5 * G}); assert not deletes() and p.load_state()["downloads"] == {}, "VPN down"
 qbit = fine
-p.replace_stuck({("radarr", r["downloadId"]): [r] for r in both}); assert not deletes(), "clocks restart after an outage"
+stuck_round({("radarr", r["downloadId"]): [r] for r in both}); assert not deletes(), "clocks restart after an outage"
 stuck_run([q(1, 5 * G - 1e7, movieId=1)], {"D1": 5 * G}); assert deletes(), "10 MB in an hour is a stall"
 stuck_run([q(1, 5 * G - 1.1e8, movieId=1)], {"D1": 5 * G}); assert not deletes(), "110 MB is slow, not stalled"
 stuck_run([q(1, 6.8 * G, size=6.85 * G, movieId=1)], {"D1": 6.857 * G}); assert deletes(), "57 MB of 6.85 GB in an hour = 5 days (real Time Bandits)"
@@ -149,12 +154,38 @@ assert len(deletes()) == 3 and queued() == [("series", 9, [1])], "one season, on
 
 stuck_run([q(1, 5 * G, movieId=1, protocol="usenet")], {"D1": 5 * G}); assert not deletes(), "not a torrent: nothing here can replace it"
 stuck_run([], {"D1": 5 * G}); assert not p.load_state()["downloads"], "gone from the queue"
+asked_, old_client = [], p.client; p.client = lambda busy: asked_.append(busy) or qbit; stuck_run([], {}); stuck_run(both, {}); p.client = old_client; assert asked_ == [False, True]
+
+# --- the only copy there is may still finish: it stays, and is looked for again later and later
+p.only_copy, waits = real_only, ["Release in queue is of equal or higher preference: WEBDL-1080p"]
+def alone(film=(), hours=1.1, marks=None, **answers):
+    reset(); old = time.time() - hours * 3600
+    data.update({("radarr", "/api/v3/movie/1"): dict(title="M", year=2000, originalLanguage=EN, **dict(film)), **{("radarr", "/api/v3/release"): answers["found"]}})
+    p.save_state({"searched": {}, "checked": {}, "downloads": {"radarr:D1": {"left": 5 * G, "since": old, "seen": time.time() - 600, **(marks or {})}}})
+    stuck_round({("radarr", "D1"): [q(1, answers.get("left", 5 * G), movieId=1)]}); return bool(deletes())
+itself = {**rel("T1", 90, 10, rejections=waits), "infoHash": None}
+def no_answer(q): raise OSError("timed out")
+for found in ([], [itself], [rel("d1", 90, 10, rejections=waits)], [rel("x", 9, 5, rejections=waits + ["Release is blocklisted"])], [rel("x", 9, 5, langs=("German",), rejections=waits)], no_answer):
+    assert not alone(found=found) and p.recent[-1]["result"] == "stalled, but there is no other copy yet", found
+assert (m_ := p.load_state()["downloads"]["radarr:D1"])["n"] == 1 and 0 <= time.time() - m_["last"] < 60 and p.now_page()["downloads"][0]["only"] and p.now_page()["downloads"][0]["still"] == 66, "still stuck, and the page can say why it stays"
+assert alone(found=[itself, rel("x", 9, 5, rejections=waits)]) and queued() == [("movie", 1, None)], "everything is rejected while it is in the queue: that does not count"
+assert alone(found=[], film={"hasFile": True}) and not [c for c in calls if c[2] == "/api/v3/release"], "an upgrade: the old file is still there"
+for ago, want in ((5.9, 0), (6.1, 1)):
+    alone(found=[], hours=30, marks={"n": 1, "last": time.time() - ago * 3600}); assert len([c for c in calls if c[2] == "/api/v3/release"]) == want, "not every round"
+alone(found=[], left=4 * G, marks={"n": 3, "last": 5}); assert "n" not in p.load_state()["downloads"]["radarr:D1"], "it moves again"
+def alone_season(found, episodes=4):
+    reset(); data.update({("sonarr", "/api/v3/series/9"): dict(title="S", originalLanguage=EN), ("sonarr", "/api/v3/release"): found})
+    return p.only_copy("sonarr", [q(1, 5 * G, seriesId=9, seasonNumber=1, episode=dict(id=n, seasonNumber=1, episodeNumber=n)) for n in range(1, episodes + 1)])
+single = lambda n: rel("s%d" % n, 5, 1, eps=[n], rejections=waits)
+assert alone_season([single(1)]) and not alone_season([single(1), single(2)]) and not alone_season([rel("pack", 5, 9, full=True)]), "a season goes when most of it can be found elsewhere"
+assert alone_season([rel("pack", 5, 9, full=True)], 1) and not alone_season([single(1)], 1), "a whole season is not picked for one episode"
+p.only_copy = lambda *a: False
 
 # --- a full disk or a missing drive is not the copy's fault
 qbit = {**fine, "failed": {"D1"}}
 stuck_run([q(1, 5 * G, status="warning", errorMessage="qBittorrent is reporting an error", movieId=1), both[1]], {"D1": 5 * G, "D2": 5 * G})
 assert [d[2][-2:] for d in deletes()] == ["/2"] and p.state_of(q(1, 5 * G, status="warning")) == "failed"
-qbit = fine; p.replace_stuck({("radarr", "D1"): [both[0]]}); assert not deletes()[1:], "its clock starts once it runs again"
+qbit = fine; stuck_round({("radarr", "D1"): [both[0]]}); assert not deletes()[1:], "its clock starts once it runs again"
 
 # --- a slow line that many share is not a stall, a dead download on it still is
 def line(mbit, n, mb, limit=0, hours=1.05):
@@ -183,6 +214,7 @@ for d, want in ((dict(connection_status="connected", dht_nodes=358, dl_info_spee
                 (dict(connection_status="firewalled", dht_nodes=0, server_state={"total_peer_connections": 3}), True), (dict(connection_status="firewalled", dht_nodes=0, server_state={"total_peer_connections": 0}), False), ([], False)):
     p.urllib.request.urlopen = lambda r, d=d, **k: Resp([{"hash": "ab"}] if r.full_url.endswith("/torrents/info?filter=errored") else d)
     assert real_client() == (want and {"speed": d.get("dl_info_speed", 0), "limit": None, "failed": {"AB"}} or None), d
+    assert bool(real_client(False)) == (d != []), "nothing to download: no connections means nothing, no answer still does"
 p.urllib.request.urlopen = open_url
 
 # --- packs: not for one missing episode, yes when most of the season is missing
@@ -203,6 +235,27 @@ def special(**kw):
 for kw in ({}, {"seasonNumber": 0, "airDateUtc": None}):
     assert special(**kw) == []; p.replace([("sonarr", [q(1, 5 * G, seriesId=9, episodeId=1, seasonNumber=kw.get("seasonNumber", 1))])], "stalled, deleted and blocked", p.REPLACE)
     assert special(**kw) == ["ep1"] and special(**kw) == [], "once, not forever"
+
+# a season that was deleted: only the episodes Sonarr looks for come back, not the ones that came along
+show(0, 10); eps = data[("sonarr", "/api/v3/episode")]
+for e in eps: e["monitored"] = e["id"] > 4
+p.replace([("sonarr", [q(1, 5 * G, seriesId=9, seasonNumber=1, episodeId=e["id"], episode=e) for e in eps])], "stalled, deleted and blocked", p.REPLACE); calls.clear()
+data[("sonarr", "/api/v3/release")] = [rel("s%d" % n, 50, 1, eps=[n]) for n in range(1, 11)]; p.do_series(9, "stalled", [1], "seeders"); assert grabs() == ["s%d" % n for n in range(5, 11)]
+
+# --- specials are searched like the rest when Sonarr looks for them
+show(0, 1); data[("sonarr", "/api/v3/episode")][0]["seasonNumber"] = 0; p.do_series(9, "seerr request", [0]); assert grabs() == ["ep1"]
+
+# --- a request for a film that is not out yet waits: what is shared before that is fake
+for out, why, want in ((False, "seerr request", []), (True, "seerr request", ["fake"]), (False, "you asked", ["fake"])):
+    reset(); data.update({("radarr", "/api/v3/movie/4"): dict(title="M", year=2027, isAvailable=out, originalLanguage=EN), ("radarr", "/api/v3/queue/details"): [], ("radarr", "/api/v3/release"): [rel("fake", 900, 2)]})
+    p.do_movie(4, why); assert grabs() == want, (out, why)
+
+# --- no answer at all says nothing about the title: the wait does not get longer
+def waited(found, n=2):
+    show(0, 2); data.update({(a, "/api/v3/release"): found for a in ("radarr", "sonarr")}); data.update({("radarr", "/api/v3/movie/4"): dict(title="M", year=2000), ("radarr", "/api/v3/queue/details"): []})
+    p.save_state({"searched": {k: dict(last=0, n=n) for k in ("radarr:4", "sonarr:9:1") if n}, "downloads": {}, "checked": {}}); p.do_movie(4, "missing"); p.do_series(9, "missing", [1])
+    assert all(time.time() - x["last"] < 60 for x in p.load_state()["searched"].values()); return [x["n"] for x in p.load_state()["searched"].values()]
+assert waited([]) == [2, 2] and waited([rel("x", 0, 1)]) == [3, 3] and waited([], 0) == [1, 1]
 
 # --- what only waits in a delay profile is picked, what really downloads is not picked twice
 for ident, want in ((None, ["ep1"]), ("D", [])):
@@ -254,6 +307,7 @@ for who, ago, want in (("Site A (private)", 30, True), ("Site A", 61, False), ("
     p.WAIT_FOR = ""; assert not p.site_resting([])
 
 # --- upgrades
+one_ = lambda n: rel("n%d" % n, 50, 1, eps=[n])
 def upgrade(files, recycle="/bin", free=2000):
     show(len(files), 0)
     data.update({("sonarr", "/api/v3/episodefile"): files, ("sonarr", "/api/v3/config/mediamanagement"): {"recycleBin": recycle},
@@ -264,6 +318,15 @@ upgrade([file(1), file(2)]); assert grabs() == ["pack"]
 upgrade([file(1), file(2, 1080)]); assert grabs() == ["ep1"] and len(searches()) == 1, "good episodes are left alone"
 upgrade([file(1, 1080), file(2, 1080)]); assert not grabs()
 upgrade([file(1), file(2)], recycle=""); assert not grabs()
+def upgrade_these(files, found, off=()):
+    real_show = globals()["show"]
+    def shown(*a): real_show(*a); data[("sonarr", "/api/v3/release")] = found; [e.update(monitored=False) for e in data[("sonarr", "/api/v3/episode")] if e["id"] in off]
+    globals()["show"] = shown; upgrade(files); globals()["show"] = real_show; return grabs()
+pack_, both_ = rel("pack", 50, 20, full=True), rel("e1e2", 50, 3, res=720, eps=[1, 2])
+assert upgrade_these([file(1), file(2)], [pack_], off=(1, 2)) == [] and "sonarr:9:1" in p.load_state()["checked"], "nobody follows it, and it does not hold up the others"
+assert upgrade_these([file(1), file(2)], [pack_, one_(1), one_(2)], off=(2,)) == ["n1"], "half of it is followed: no whole season"
+assert upgrade_these([file(1), file(2), file(3, 1080)], [both_]) == ["e1e2"], "a double episode is grabbed once"
+assert upgrade_these([file(1), file(2, 1080)], [both_]) == [], "and not when it is worse for one of the two"
 upgrade([file(1), file(2)], free=290); assert not grabs() and not searches() and not p.load_state()["checked"], "tried again once there is space"
 
 assert p.UPGRADE_HOURS == 0, "upgrades are off until somebody switches them on"
@@ -284,6 +347,8 @@ assert p.next_upgrade({("radarr", "D"): [dict(movieId=2)]}, [])[2:] == ("up-movi
 st = p.load_state(); st["checked"] = {"radarr:%d" % i: time.time() for i in (1, 2, 3)}; p.save_state(st)
 assert p.next_upgrade({}, [])[2:] == ("up-series", 9, [2])
 assert p.next_upgrade({("sonarr", "D"): [dict(seriesId=9)]}, []) is None
+data[("sonarr", "/api/v3/series")][0]["seasons"] = [dict(seasonNumber=2, monitored=False)]; assert p.next_upgrade({}, []) is None, "nobody follows that season"
+data[("sonarr", "/api/v3/series")][0]["seasons"][0]["monitored"] = True; assert p.next_upgrade({}, [])[2:] == ("up-series", 9, [2])
 st["checked"] = {}; p.save_state(st); data.update({(a, "/api/v3/queue"): {"records": []} for a in ("radarr", "sonarr")})
 ready("radarr", "/bin", "/m"); assert p.next_upgrade({}, [])[2:] == ("up-movie", 1, None), "the wrong ones are on a full disk, this one is not"
 ready("radarr", ""); assert p.next_upgrade({}, [])[2:] == ("up-series", 9, [2]) and p.now_page()["no_bin"] == ["radarr"], "Radarr has no recycle bin: Sonarr gets its turn, and the page says it"
@@ -321,10 +386,16 @@ now = p.datetime.now(p.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 data[("radarr", "/api/v3/wanted/missing")] = {"records": [dict(id=i, isAvailable=i != 3) for i in range(1, 12)]}
 data[("sonarr", "/api/v3/wanted/missing")] = {"records": [dict(id=70, seriesId=7, seasonNumber=2, airDateUtc=now), dict(id=71, seriesId=7, seasonNumber=0)]}
 st = p.load_state(); st["searched"] = {"radarr:1": dict(last=time.time() - 3600, n=1), "gone": dict(last=0, n=1)}; p.save_state(st)
-assert p.queue_missing({("radarr", "D"): [dict(movieId=2)]}, []) == 10
+assert p.queue_missing({("radarr", "D"): [dict(movieId=2)]}, []) == 11
 got = [p.jobs.get()[2:5] for _ in range(p.jobs.qsize())]
 assert len(got) == p.ITEMS_PER_TICK and got[0] == ("series", 7, [2]) and not {1, 2, 3} & {g[1] for g in got[1:]}, got
 assert "gone" not in p.load_state()["searched"]
+data[("radarr", "/api/v3/wanted/missing")] = {"records": [dict(id=i, isAvailable=True) for i in (1, 2)]}
+data[("sonarr", "/api/v3/wanted/missing")] = {"records": [dict(id=i, seriesId=i, seasonNumber=1, airDateUtc=now) for i in range(70, 90)]}
+st = p.load_state(); st["searched"] = {"radarr:1": dict(last=9, n=1), "radarr:2": dict(last=5, n=1)}; p.save_state(st); p.queue_missing({}, [])
+assert queued() == [("series", 70, [1]), ("movie", 2, None)], "many new episodes leave a place for the title that waits longest"
+data[("sonarr", "/api/v3/wanted/missing")] = {"records": [dict(id=71, seriesId=7, seasonNumber=0)]}; data[("radarr", "/api/v3/wanted/missing")] = {"records": []}
+p.queue_missing({}, []); assert queued() == [("series", 7, [0])], "a special"
 
 # --- a Seerr request overtakes background work
 reset(); p.put(p.BACKGROUND, "movie", 1); p.put(p.REQUEST, "seerr-movie", 2)
@@ -348,13 +419,15 @@ p.last_round -= 7201; page.do_GET(); assert page.code == 503
 
 # --- /imports turns red while a finished download waits for a human
 p.WAIT_FOR = "Site A"
-def imports(state):
+def imports(state, **more):
     reset()
     data[("radarr", "/api/v3/queue")] = {"records": []}
-    data[("sonarr", "/api/v3/queue")] = {"records": [q(1, 0, status="completed", seriesId=9, seasonNumber=1, trackedDownloadState=state)]}
+    data[("sonarr", "/api/v3/queue")] = {"records": [q(1, 0, status="completed", seriesId=9, seasonNumber=1, trackedDownloadState=state, **more)]}
     data[("radarr", "/api/v3/log")] = {"records": [dict(message="API Request Limit reached for Site A", time=stamp(5))]}
     p.tick(); page.path = "/imports"; page.do_GET(); return page.code, list(p.blocked)
 assert imports("importBlocked") == (503, ["t1"]) and imports("importPending") == (200, [])
+for state in ("importPending", "downloading"): assert imports(state, trackedDownloadStatus="warning") == (503, ["t1"]), "a fake, or a folder Sonarr cannot see: it never gets added by itself"
+assert p.state_of(q(1, 5, trackedDownloadStatus="warning", status="warning")) == "downloading", "only a finished one"
 def gone(e): raise OSError("refused")
 imports("importBlocked"); data[("sonarr", "/api/v3/queue")] = gone; p.tick(); page.do_GET(); assert page.code == 503, "Sonarr being away solves nothing"
 p.WAIT_FOR = ""
@@ -366,7 +439,7 @@ sq = lambda id, left, s, n, **kw: q(id, left, seriesId=9, seasonNumber=s, episod
 packs = [sq(5, 2 * G, 1, n) for n in (1, 2)]
 for r in packs: r["downloadId"] = "PACK"
 data.update({("radarr", "/api/v3/queue"): {"records": [q(1, 5 * G, movieId=7)]},
-             ("sonarr", "/api/v3/queue"): {"records": packs + [sq(6, 0, 2, 3, status="completed", trackedDownloadState="importBlocked"),
+             ("sonarr", "/api/v3/queue"): {"records": packs + [sq(6, 0, 2, 3, status="completed", trackedDownloadState="importBlocked", statusMessages=[dict(title="t", messages=[]), dict(title="f", messages=["Sample"])]),
                                                                sq(7, 0, 2, 4, size=0, status="queued", errorMessage="downloading metadata")]},
              ("radarr", "/api/v3/movie/7"): dict(id=7, title="Dorian Gray", year=2009), ("sonarr", "/api/v3/series/9"): dict(id=9, title="Halo")})
 p.names.clear()
@@ -377,7 +450,7 @@ p.remember({"app": "sonarr", "item": "Halo S01 pack", "reason": "stalled", "resu
 v = p.now_page()
 assert [(d["title"], d["state"], d["still"], d["why"]) for d in v["downloads"]] == [
     ("Dorian Gray (2009)", "downloading", 40, None), ("Halo", "downloading", 0, "stalled"), ("Halo", "blocked", 0, None), ("Halo", "starting", 0, None)]
-assert v["downloads"][1]["episodes"] == [(1, 1), (1, 2)]
+assert v["downloads"][1]["episodes"] == [(1, 1), (1, 2)] and [d["says"] for d in v["downloads"]] == ["", "", "Sample", ""]
 assert [(x["title"], x["season"], round((x["next"] - t0) / 3600)) for x in v["looking"]] == [("Halo", 3, 12)], "the film is downloading, so it is not looked for"
 data[("sonarr", "/api/v3/queue")] = gone
 v = p.now_page(); assert v["down"] == ["sonarr"] and len(v["downloads"]) == 1
@@ -524,6 +597,8 @@ def kept(): return p.load(p.LINKS_FILE, {})
 was_links, p.links = p.links, {a: {"url": "", "key": ""} for a in p.NAMES}
 page.path = "/now"; page.do_GET(); assert page.code == 200 and page.obj["connected"] == [] == page.obj["down"], "a first start shows a page, not an error"
 p.tick(); assert p.jobs.empty()
+shut = lambda path: p.urllib.request.urlopen(ME + path).headers["Cross-Origin-Resource-Policy"]
+assert shut("/now") == "same-origin" and shut("/icon-192.png") is None, "other websites get no posters, a dashboard gets the icon"
 # it finds them itself, by what they show and not only by their port, and looks nowhere but at home
 import socket
 def told(host=""): assert click({"do": "connections", "host": host}) == 200 and KEY not in p.json.dumps(page.obj); return page.obj["connections"]

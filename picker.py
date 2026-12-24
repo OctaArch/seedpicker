@@ -12,7 +12,7 @@ neither the title's original one nor one you welcome (SPOKEN), and releases of
 another show that an indexer filed under the same ID.
 
 Every TICK_MINUTES it also, on its own:
-  - deletes and blocks downloads stalled for STUCK_HOURS and grabs the most-seeded other one
+  - deletes and blocks downloads stalled for STUCK_HOURS and grabs the most-seeded other one, if there is one
   - searches monitored titles that are missing in Radarr/Sonarr
   - only if you switch it on: every UPGRADE_HOURS, checks one movie or season below 720p or with the wrong audio
 
@@ -24,7 +24,6 @@ It also serves a page (page.html) that shows the downloads and changes the setti
 Stdlib only. Config via environment variables; what is changed on the page is kept in settings.json, or connections.json
 for the addresses and API keys, and wins.
 """
-import argparse
 import http.client
 import ipaddress
 import itertools
@@ -227,10 +226,11 @@ def save_state(st):
     save(STATE_FILE, st)
 
 
-def searched(key, title):
+def searched(key, title, more=1):
+    """-1 takes a try back when the sites sent nothing at all: maybe the internet is down, so the wait must not get longer."""
     st = load_state()
     old = st["searched"].get(key, {})
-    st["searched"][key] = {**old, "title": title, "last": time.time(), "n": old.get("n", 0) + 1}
+    st["searched"][key] = {**old, "title": title, "last": time.time(), "n": max(1, old.get("n", 0) + more)}
     save_state(st)
 
 
@@ -280,12 +280,10 @@ def same_show(r, item):
     return clean(r["seriesTitle"]) in {clean(n) for n in names}
 
 
-def refused(r, upgrading):
-    """An upgrade may ignore "Existing file ..." rejections; better() decides those."""
-    if not r.get("rejected"):
-        return False
+def refused(r, fine):
+    """fine: words in a rejection that does not count, like "Existing file" for an upgrade: better() decides that one."""
     why = r.get("rejections") or []
-    return not (upgrading and why and all(x.startswith("Existing file") for x in why))
+    return bool(r.get("rejected")) and not (fine and why and all(fine in x for x in why))
 
 
 def beats(a, b):
@@ -293,12 +291,12 @@ def beats(a, b):
     return resolution(a) > resolution(b) and a["seeders"] > b["seeders"] and a["size"] < b["size"]
 
 
-def choose(releases, mode=None, item=None, upgrading=False):
+def choose(releases, mode=None, item=None, fine=""):
     """Return (pick, details). Pick is None when nothing usable."""
     mode = mode or AVG_MODE
     usable = {}
     for r in releases or []:
-        if refused(r, upgrading) or r.get("protocol") != "torrent":
+        if refused(r, fine) or r.get("protocol") != "torrent":
             continue
         if not language_ok(r, original_language(item or {})) or not same_show(r, item):
             continue
@@ -340,10 +338,10 @@ def search(app, **params):
         return []
 
 
-def take(app, entry, releases, mode, item, upgrading=False):
+def take(app, entry, releases, mode, item, fine=""):
     """Grab the pick, or the next best when its indexer cannot deliver it. Returns what was grabbed, or None."""
     for _ in range(3):
-        pick, info = choose(releases, mode, item, upgrading)
+        pick, info = choose(releases, mode, item, fine)
         if not pick:
             return None
         failed = None
@@ -365,11 +363,15 @@ def do_movie(movie_id, reason, mode=None):
     title = "%s (%s)" % (m.get("title"), m.get("year"))
     if m.get("hasFile"):
         return remember({"app": "radarr", "item": title, "result": "has file", "reason": reason})
+    if reason == "seerr request" and not m.get("isAvailable", True):  # what is shared before that is nearly always fake
+        return remember({"app": "radarr", "item": title, "result": "not out yet, will be searched when it is", "reason": reason})
     # without an id it only waits in a delay profile, and with their own searching off nobody else would ever pick it
     if any(q.get("downloadId") for q in api("radarr", "GET", "/api/v3/queue/details", {"movieId": movie_id}) or []):
         return remember({"app": "radarr", "item": title, "result": "already downloading", "reason": reason})
     searched(key, title)
     releases = search("radarr", movieId=movie_id)
+    if not releases:
+        searched(key, title, -1)
     if not take("radarr", {"item": title, "reason": reason}, releases, mode, m):
         remember({"app": "radarr", "item": title, "result": "no usable release, will retry", "reason": reason, "total": len(releases)})
 
@@ -396,7 +398,7 @@ def do_series(series_id, reason, seasons=None, mode=None):
             have[e["seasonNumber"]] = have.get(e["seasonNumber"], 0) + 1
         if e.get("hasFile") or e["id"] in queued or (seasons and e["seasonNumber"] not in seasons):
             continue
-        if e["id"] in again or (e["seasonNumber"] and e.get("monitored") and e.get("airDateUtc") and e["airDateUtc"] <= now):
+        if e["id"] in again or (e.get("monitored") and e.get("airDateUtc") and e["airDateUtc"] <= now):
             missing.setdefault(e["seasonNumber"], []).append(e)
     if not missing:
         return remember({"app": "sonarr", "item": title, "result": "nothing missing", "reason": reason})
@@ -420,6 +422,8 @@ def do_series(series_id, reason, seasons=None, mode=None):
         for e in random.sample(left, min(len(left), limit)):
             found[e["id"]] = [r for r in search("sonarr", episodeId=e["id"]) if not r.get("fullSeason")]
             time.sleep(3)
+        if not any([releases, *found.values()]):
+            searched("sonarr:%s:%s" % (series_id, season), label, -1)
         grabbed, none = set(), 0
         for e in eps:
             if grabbed & {r["guid"] for r in found[e["id"]]}:  # came along in a double episode
@@ -451,15 +455,16 @@ def queues():
     return downloads, down
 
 
-def client():
-    """How fast qBittorrent is, and what failed in it. None when it or its VPN is down: then everything stalls and no release is to blame."""
+def client(busy=True):
+    """How fast qBittorrent is, and what failed in it. None when it or its VPN is down: then everything stalls and no release is to blame.
+    busy: it has something to download. Without that, no connections means nothing."""
     get = lambda path, params=None: json.loads(raw("qbit", "GET", path, params, timeout=15))
     try:
         t = get("/api/v2/transfer/info")
         speed = t.get("dl_info_speed", 0)
         # a dead VPN shows as 0 DHT nodes long before the status changes. With DHT switched off (private sites), any peer will do
         # shortcut: with DHT off and nothing but dead torrents there is no peer either, so those are left alone
-        if not speed and (t.get("connection_status") == "disconnected"
+        if busy and not speed and (t.get("connection_status") == "disconnected"
                           or not t.get("dht_nodes") and not get("/api/v2/sync/maindata")["server_state"]["total_peer_connections"]):
             return None
         return {"speed": speed, "limit": t.get("dl_rate_limit"), "failed": {x["hash"].upper() for x in get("/api/v2/torrents/info", {"filter": "errored"})}}
@@ -485,7 +490,7 @@ def replace_stuck(downloads, down=()):
     global offline, failed, fastest
     if not links["qbit"]["url"]:
         return  # the page says so
-    st, now, qbit = load_state(), time.time(), client()
+    st, now, qbit = load_state(), time.time(), client(bool(downloads))
     offline = qbit is None
     if offline:
         st["downloads"] = {}  # every clock starts over once it is back
@@ -509,11 +514,47 @@ def replace_stuck(downloads, down=()):
         if not mark or moved or now - mark.get("seen", 0) > 3 * TICK_MINUTES * 60:
             mark = {"left": left, "since": now}
         marks[key] = {**mark, "seen": now}
-        if now - mark["since"] >= STUCK_HOURS * 3600:
-            stuck.append((app, recs))
+        if now - mark["since"] >= STUCK_HOURS * 3600 and now >= (next_search(mark) if mark.get("n") else 0):
+            stuck.append((app, did))
     st["downloads"] = marks
     save_state(st)
-    replace(stuck, "stalled, deleted and blocked", REPLACE)
+    for ident in stuck:
+        put(REPLACE, "stuck", ident)
+
+
+def only_copy(app, recs):
+    """Whether nothing else can be picked instead of this download. For a season: instead of most of its episodes."""
+    q, release = recs[0], lambda t: clean(re.sub(r"\.\w{3}$", "", t or ""))
+    # shortcut: a site that shows no hash and has another name for it makes it look like another copy, then it is swapped like any other
+    other = lambda r: (r.get("infoHash") or "").upper() != q["downloadId"].upper() and release(r.get("title")) != release(q.get("title"))
+    if app == "radarr":
+        item = api(app, "GET", "/api/v3/movie/%s" % q["movieId"])
+        found = [] if item.get("hasFile") else [search(app, movieId=q["movieId"])]
+    else:
+        item, eps = api(app, "GET", "/api/v3/series/%s" % q["seriesId"]), [r["episode"] for r in recs if r.get("episode") and not r["episode"].get("hasFile")]
+        if len(eps) > 1:
+            releases = search(app, seriesId=q["seriesId"], seasonNumber=q["seasonNumber"])
+            found = [[r for r in releases if r.get("fullSeason")] + for_episode(releases, e) for e in eps]
+        else:
+            found = [[r for r in search(app, episodeId=e["id"]) if not r.get("fullSeason")] for e in eps]
+    # while it is in the queue, everything else is rejected because of it. An upgrade (nothing found here) may go: the old file is still there
+    there = [rs for rs in found if choose([r for r in rs if other(r)], item=item, fine="in queue")[0]]
+    return len(there) * 2 < len(found)
+
+
+def unstick(ident):
+    app, did = ident
+    recs = fetch_queue(app).get(ident)
+    if not recs:
+        return  # it finished in the meantime
+    if not only_copy(app, recs):
+        return replace([(app, recs)], "stalled, deleted and blocked", REPLACE)
+    st = load_state()
+    mark = st["downloads"].get("%s:%s" % ident)
+    if mark:  # looked for again later, as for a missing title
+        mark.update(last=time.time(), n=mark.get("n", 0) + 1)
+        save_state(st)
+    remember({"app": app, "item": recs[0].get("title"), "result": "stalled, but there is no other copy yet"})
 
 
 def replace(unwanted, why, prio):
@@ -532,7 +573,8 @@ def replace(unwanted, why, prio):
         if app == "radarr":
             todo["radarr:%s" % q.get("movieId")] = ("movie", q.get("movieId"), None)
         else:
-            lost.update(r.get("episodeId") for r in recs)
+            if not any((r.get("episode") or {}).get("monitored") for r in recs):  # else Sonarr looks for those, and the others only came along
+                lost.update(r.get("episodeId") for r in recs)
             for n in sorted({r["seasonNumber"] for r in recs if r.get("seasonNumber") is not None}):
                 todo["sonarr:%s:%s" % (q.get("seriesId"), n)] = ("series", q.get("seriesId"), [n])
     soon = time.time() + 20  # let the *arr drop them from its queue first
@@ -559,7 +601,7 @@ def queue_missing(downloads, down):
         if m.get("isAvailable") and ("radarr", m["id"]) not in queued:
             want["radarr:%s" % m["id"]] = ("movie", m["id"], None, False)
     for e in wanted("sonarr"):
-        if e["seasonNumber"] and ("sonarr", e["id"]) not in queued:
+        if ("sonarr", e["id"]) not in queued:
             key = "sonarr:%s:%s" % (e["seriesId"], e["seasonNumber"])
             new = (e.get("airDateUtc") or "") > fresh or (key in want and want[key][3])
             want[key] = ("series", e["seriesId"], [e["seasonNumber"]], new)
@@ -568,7 +610,11 @@ def queue_missing(downloads, down):
     save_state(st)
     due = lambda k: next_search(st["searched"].get(k))
     ready = sorted((k for k in want if due(k) <= time.time()), key=lambda k: (not want[k][3], due(k)))
-    for k in ready[:ITEMS_PER_TICK]:
+    turn = ready[:ITEMS_PER_TICK]
+    old = [k for k in ready if not want[k][3]]
+    if len(turn) > 1 and old and old[0] not in turn:  # many new episodes must not keep the rest waiting for days
+        turn[-1] = old[0]
+    for k in turn:
         put(BACKGROUND, *want[k][:3])
     return len(want)
 
@@ -617,7 +663,7 @@ def next_upgrade(downloads, down):
     busy = {("radarr", r.get("movieId")) for (a, _), rs in downloads.items() if a == "radarr" for r in rs}
     busy |= {("sonarr", r.get("seriesId")) for (a, _), rs in downloads.items() if a == "sonarr" for r in rs}
     found = []  # (last check, audio is fine, key, kind, id, seasons)
-    fields = ("id", "path", "monitored", "originalLanguage", "name", "movieFile", "quality", "resolution", "mediaInfo", "audioLanguages")
+    fields = ("id", "path", "monitored", "originalLanguage", "name", "movieFile", "quality", "resolution", "mediaInfo", "audioLanguages", "seasons", "seasonNumber")
     def library(app, path):
         room = tuple(ask(app, down, may_upgrade))
         return (x for x in (ask(app, down, api, "GET", path, only=fields) if room else ()) if x["path"].startswith(room))
@@ -628,9 +674,9 @@ def next_upgrade(downloads, down):
     for s in library("sonarr", "/api/v3/series"):
         if not s.get("monitored") or ("sonarr", s["id"]) in busy:
             continue
-        lang, seasons = original_language(s), {}
+        lang, seasons, off = original_language(s), {}, {x["seasonNumber"] for x in s.get("seasons") or [] if not x.get("monitored")}
         for f in ask("sonarr", down, api, "GET", "/api/v3/episodefile", {"seriesId": s["id"]}):
-            if f["seasonNumber"] and poor(f, lang):
+            if f["seasonNumber"] and f["seasonNumber"] not in off and poor(f, lang):
                 seasons[f["seasonNumber"]] = seasons.get(f["seasonNumber"], False) or wrong_audio(f, lang)
         for n, wrong in seasons.items():
             found.append(("sonarr:%s:%s" % (s["id"], n), not wrong, "up-series", s["id"], [n]))
@@ -642,7 +688,7 @@ def swap(app, label, item, releases, files, mode):
     """Apply the rule to the releases that beat every file they would replace."""
     releases = [r for r in releases if all(better(r, f, original_language(item)) for f in files)]
     entry = {"item": label, "reason": "upgrade", "have": sorted({resolution(f) for f in files})}
-    return take(app, entry, releases, mode, item, upgrading=True)
+    return take(app, entry, releases, mode, item, "Existing file")
 
 
 def checked(key):
@@ -666,19 +712,29 @@ def upgrade_season(series_id, season, mode=None):
     lang, label = original_language(s), "%s S%02d" % (s.get("title"), season)
     files = {f["id"]: f for f in api("sonarr", "GET", "/api/v3/episodefile", {"seriesId": series_id})
              if f["seasonNumber"] == season}
-    bad = {i for i, f in files.items() if poor(f, lang)}
-    if not bad or not s["path"].startswith(may_upgrade("sonarr")):
+    eps = [e for e in api("sonarr", "GET", "/api/v3/episode", {"seriesId": series_id}) if e.get("episodeFileId") in files]
+    bad = {e["episodeFileId"] for e in eps if e.get("monitored") and poor(files[e["episodeFileId"]], lang)}
+    if bad and not s["path"].startswith(may_upgrade("sonarr")):
         return
     checked("sonarr:%s:%s" % (series_id, season))
+    if not bad:
+        return
     rel = search("sonarr", seriesId=series_id, seasonNumber=season)
     if len(bad) == len(files):  # a pack only when every file in the season is poor
         if swap("sonarr", label + " pack", s, [r for r in rel if r.get("fullSeason")], files.values(), mode):
             return
-    eps = [e for e in api("sonarr", "GET", "/api/v3/episode", {"seriesId": series_id})
-           if e.get("monitored") and e.get("episodeFileId") in bad]
-    # a list, not a generator: every episode gets its try
-    if not any([swap("sonarr", "%sE%02d" % (label, e["episodeNumber"]), s, for_episode(rel, e), [files[e["episodeFileId"]]], mode)
-                for e in eps]):
+    grabbed = set()
+    for e in eps:
+        if not e.get("monitored") or e["episodeFileId"] not in bad:
+            continue
+        # a double episode has to be better than both files it replaces
+        good = [r for r in for_episode(rel, e) if all(better(r, files[x["episodeFileId"]], lang) for x in eps if x["episodeNumber"] in r["mappedEpisodeNumbers"])]
+        if grabbed & {r["guid"] for r in good}:  # came along in a double episode
+            continue
+        pick = swap("sonarr", "%sE%02d" % (label, e["episodeNumber"]), s, good, [files[e["episodeFileId"]]], mode)
+        if pick:
+            grabbed.add(pick["guid"])
+    if not grabbed:
         remember({"app": "sonarr", "item": label, "reason": "upgrade", "result": "nothing better"})
 
 
@@ -710,7 +766,7 @@ def tick():
     if len(down) == len(connected()):
         return  # last_round stays, so /status turns red when this goes on
     if not down:  # else what waits in the one that is away would look solved
-        blocked = [r[0]["title"] for r in downloads.values() if r[0].get("trackedDownloadState") == "importBlocked"]
+        blocked = [r[0]["title"] for r in downloads.values() if not_added(r[0])]
     if PAUSED:
         last_round = time.time()
         return
@@ -779,6 +835,8 @@ def run_job(job):
         recs = fetch_queue(ident[0]).get(ident)
         if recs:  # it may have finished since the click
             replace([(ident[0], recs)], "swapped by you", HAND)
+    elif kind == "stuck":
+        unstick(ident)
     elif kind == "moved":
         moved(ident)
     elif kind == "tick":
@@ -1042,7 +1100,7 @@ def moved(app):
     if app:
         theirs = ("movie", "up-movie") if app == "radarr" else ("series", "up-series")
         for j in [jobs.get() for _ in range(jobs.qsize())]:
-            if j[2] not in theirs and not (j[2] == "swap" and j[3][0] == app):  # what the other app or a request waits for stays
+            if j[2] not in theirs and not (j[2] in ("swap", "stuck") and j[3][0] == app):  # what the other app or a request waits for stays
                 jobs.put(j)
         names.clear()
         with past:
@@ -1097,9 +1155,14 @@ def about(app, recs):
             "quality": (((recs[0].get("quality") or {}).get("quality")) or {}).get("name")}
 
 
+def not_added(q):
+    """Finished, but Radarr or Sonarr could not add it: a fake, a folder they cannot see, a name they do not know."""
+    return q.get("trackedDownloadState") == "importBlocked" or (q.get("status") == "completed" and q.get("trackedDownloadStatus") in ("warning", "error"))
+
+
 def state_of(q):
     status = q.get("status")
-    if q.get("trackedDownloadState") == "importBlocked":
+    if not_added(q):
         return "blocked"
     if (q.get("downloadId") or "").upper() in failed:
         return "failed"
@@ -1125,7 +1188,8 @@ def now_page():
         watched = t - mark.get("seen", 0) < 3 * TICK_MINUTES * 60
         rows.append({**row, "download": did, "release": q.get("title"), "size": q.get("size") or 0, "left": q.get("sizeleft") or 0,
                      "ready": q.get("estimatedCompletionTime"), "state": state_of(q), "why": why.get((app, label)),
-                     "still": round((t - mark["since"]) / 60) if watched and not PAUSED else 0})
+                     "still": round((t - mark["since"]) / 60) if watched and not PAUSED else 0,
+                     "only": bool(mark.get("n")), "says": next((m for x in q.get("statusMessages") or [] for m in x.get("messages") or []), "")[:200]})
     looking = []
     for key, s in st["searched"].items():
         app, ident, *season = key.split(":")
@@ -1291,6 +1355,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        if self.path.split("?")[0] not in FILES:  # other websites get no posters. A dashboard at home may show the icon
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; "
                          "style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.end_headers()
@@ -1364,12 +1430,6 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--movie", type=int, help="run once for a Radarr movie id")
-    ap.add_argument("--series", type=int, help="run once for a Sonarr series id")
-    ap.add_argument("--season", type=int, action="append")
-    ap.add_argument("--once", action="store_true", help="run one round and exit")
-    args = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))  # as the only program in a container it would not hear "stop" otherwise
     recent[:] = load(HISTORY_FILE, [])
     try:
@@ -1384,15 +1444,6 @@ def main():
             change({k: v})
         except ValueError as exc:  # left over from another version
             log.warning("setting ignored: %s", exc)
-    if args.movie:
-        return do_movie(args.movie, "cli")
-    if args.series:
-        return do_series(args.series, "cli", args.season)
-    if args.once:
-        put(TICK, "tick")
-        while not jobs.empty():
-            run_job(jobs.get())
-        return
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=ticker, daemon=True).start()
     log.info("SeedPicker on :%s mode=%s top_n=%s dry_run=%s", PORT, AVG_MODE, TOP_N, DRY_RUN)

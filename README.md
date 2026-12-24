@@ -51,7 +51,7 @@ volumes:
 ## What it does for you
 
 - **Picks a sensible copy.** Not the biggest, not the smallest, and not one that nobody shares.
-- **Gets stuck downloads moving.** If one has hardly moved for an hour, it is removed and another copy is picked.
+- **Gets stuck downloads moving.** If one has hardly moved for an hour, it is removed and another copy is picked. If there is no other copy, it stays, because it may still finish.
 - **Keeps looking.** What can't be found today is tried again later, by itself.
 - **Checks the language.** You choose the languages you watch in. Copies in other languages are skipped.
 - **Handles requests.** Someone asks for a film in Seerr, and SeedPicker picks the copy.
@@ -93,7 +93,8 @@ You would rather have the quickest download, whatever its size? That's one click
 ## Good to know
 
 - **It takes over the choosing.** Once connected, Radarr and Sonarr stop picking copies on their own. You can undo that at any time, see [Remove it](#remove-it).
-- **Only for torrents,** with qBittorrent. Usenet downloads are left alone.
+- **Only for torrents,** with qBittorrent. If you also use Usenet: nothing new comes from it while SeedPicker is connected, because Radarr and Sonarr no longer pick by themselves. What is already downloading there is left alone.
+- **qBittorrent gets more room.** It may run at least 24 downloads at once and share as many as it has. Your speed limits stay as they are.
 - **Keep it at home.** The page has no login, so anyone in your home network can press its buttons. It turns away visitors from the internet, but still don't open its port to them.
 - **On a rented server,** write `127.0.0.1` instead of `0.0.0.0` in step 1. Docker opens a port past most firewalls, and this keeps it shut. Then reach the page through an SSH tunnel. With a VPN, write the server's VPN address there instead.
 - **An app wasn't found?** Open Settings, press **Connect** next to it and type the address you normally open it with, like `http://192.168.1.10:7878`. Don't use `localhost`: inside Docker, that means SeedPicker itself.
@@ -108,6 +109,8 @@ docker pull ghcr.io/octaarch/seedpicker && docker rm -f seedpicker
 ```
 
 Then run the command from step 1 again. Your settings stay. With a compose file, it's `docker compose pull && docker compose up -d`.
+
+Something broke after an update? Every version also has its date as a name. Write `ghcr.io/octaarch/seedpicker:2026-12-24` instead of `ghcr.io/octaarch/seedpicker` to go back to that one. [Here are all of them](https://github.com/OctaArch/seedpicker/pkgs/container/seedpicker).
 
 ## Remove it
 
@@ -124,6 +127,8 @@ Then remove SeedPicker and its settings:
 ```bash
 docker rm -f seedpicker && docker volume rm seedpicker
 ```
+
+With a compose file, it's `docker compose down -v`. The `-v` matters: without it, your saved keys stay on the disk. In TrueNAS or Portainer, delete its volume together with the app.
 
 ## Buy me a coffee
 
