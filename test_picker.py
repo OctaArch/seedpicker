@@ -90,6 +90,7 @@ for a, b in (("That 70s Show", "That '70s Show"), ("The Agency", "The Agency (20
     assert p.clean(a) == p.clean(b) != "", (a, b)
 
 assert p.clean("Ходячие мертвецы") != p.clean("進撃の巨人")
+t0 = time.time(); assert p.clean("Show" + " " * 60000 + "B") == "show" and time.time() - t0 < .5, "a very long release name must not stop everything"
 
 # --- upgrade rejections
 have = rel("x", 5, 2, rejections=["Existing file meets cutoff: Bluray-480p"])
@@ -641,11 +642,15 @@ rules = headers("/")["Content-Security-Policy"]; assert rules.count("'sha256-") 
 for origin, end in (("http://a", "SameSite=Strict"), ("https://a", "SameSite=Strict; Secure")):
     made = headers("/login", b'{"password": "just a test"}', Origin=origin)["Set-Cookie"]; assert made.startswith("seedpicker=") and made.endswith("; Path=/; Max-Age=2592000; HttpOnly; " + end), made
 # it finds them itself, by what they show and not only by their port, and looks nowhere but at home
-import socket
+import socket, contextlib, struct
 # a flood of connections that say nothing: no more than 100 at once, and it answers again as soon as they are gone
 many = [socket.create_connection(("127.0.0.1", me.server_port)) for _ in range(140)]; [s.send(b"G") for s in many]; time.sleep(.3); assert p.threading.active_count() <= 101
-for s in many: s.close()
-time.sleep(.3); assert headers("/status")["Content-Length"]
+with contextlib.redirect_stderr(p_io.StringIO()) as noise:
+    for s in many:
+        with contextlib.suppress(OSError): s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # hangs up in the middle, not politely. The ones over 100 are shut already
+        s.close()
+    time.sleep(.3)
+assert headers("/status")["Content-Length"] and not noise.getvalue(), "and the ones that hang up fill no log"
 def told(host=""): assert click({"do": "connections", "host": host}) == 200 and KEY not in p.json.dumps(page.obj); return page.obj["connections"]
 def found(host="127.0.0.1"): return [c["found"] for c in told(host).values()]
 names_asked = []

@@ -270,6 +270,7 @@ def language_ok(r, original):
 
 
 def clean(title):
+    title = title[:300]  # shortcut: longer names count by their first 300 characters, raise it if a real one is ever longer. Strangers write them, and the year check takes the square of the length
     t = unicodedata.normalize("NFKD", title.lower().replace("&", " and ")).encode("ascii", "ignore").decode()
     t = re.sub(r"\W*\b(19|20)\d\d\W*$", "", t) or t  # "The Agency (2024)" = "The Agency"
     t = re.sub(r"\b(\w)[.* ]+(?=\w\b)", r"\1", t)  # "S.W.A.T." = "SWAT", before its "a" is dropped
@@ -1530,6 +1531,10 @@ class Server(ThreadingHTTPServer):
         if threading.active_count() > 100:  # shortcut: somebody at home who opens this many can block the page, but not the picking
             return self.shutdown_request(request)
         super().process_request(request, address)
+
+    def handle_error(self, request, address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):  # a visitor who hangs up is no news, and Docker keeps every line of it forever
+            super().handle_error(request, address)
 
 
 def main():
