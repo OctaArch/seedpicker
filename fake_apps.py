@@ -8,23 +8,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = "0123456789abcdef0123456789abcdef"
 FRONT = {"radarr": b"<title>Login - Radarr</title>", "sonarr": b"<title>Login - Sonarr</title>", "qbit": b"<title>qBittorrent WebUI</title>"}
+BIN = {"id": 1, "recycleBin": "", "recycleBinCleanupDays": 7}
 START = {
-    "radarr": {"indexer": {"id": 1, "rssSyncInterval": 60, "other": 5}, "downloadclient": {"id": 1, "autoRedownloadFailed": True}},
-    "sonarr": {"indexer": {"id": 1, "rssSyncInterval": 0}, "downloadclient": {"id": 1, "autoRedownloadFailed": False, "autoRedownloadFailedFromInteractiveSearch": False}},
+    "radarr": {"mediamanagement": BIN, "indexer": {"id": 1, "rssSyncInterval": 60, "other": 5}, "downloadclient": {"id": 1, "autoRedownloadFailed": True}},
+    "sonarr": {"mediamanagement": BIN, "indexer": {"id": 1, "rssSyncInterval": 0}, "downloadclient": {"id": 1, "autoRedownloadFailed": False, "autoRedownloadFailedFromInteractiveSearch": False}},
     "seerr": {"webhook": {"enabled": False, "embedPoster": True, "types": 0, "options": {"webhookUrl": "", "jsonPayload": "{}", "customHeaders": [], "supportVariables": False}},
               "radarr": [{"id": 0, "name": "Films", "is4k": False, "isDefault": True, "hostname": "127.0.0.1", "port": 7878, "apiKey": KEY, "preventSearch": False},
-                         {"id": 1, "name": "4K", "is4k": True, "isDefault": True, "hostname": "127.0.0.1", "port": 7879, "apiKey": "4k", "preventSearch": True}],
+                         {"id": 1, "name": "4K", "is4k": True, "isDefault": True, "hostname": "127.0.0.1", "port": 7879, "apiKey": "4k", "preventSearch": False}],
               "sonarr": [{"id": 0, "name": "Shows", "is4k": False, "isDefault": True, "hostname": "sonarr", "port": 8989, "apiKey": KEY, "preventSearch": True}]},
-    "qbit": {"max_active_downloads": 3, "max_active_uploads": 3, "max_active_torrents": 5, "save_path": "/x"}}
+    "qbit": {"max_active_downloads": 3, "max_active_uploads": 3, "max_active_torrents": 5, "max_seeding_time_enabled": True, "max_seeding_time": 20160, "max_ratio_act": 1, "save_path": "/x"}}
 
 
 class App(ThreadingHTTPServer):
     """What it was asked is in .seen, what it holds in .has. mode: '', 'moved' (sends everybody on), 'login' (qBittorrent wants its key), 'open' (no login at home), 'broken' or 'html'."""
     daemon_threads = True
 
-    def __init__(self, name, port=0):
+    def __init__(self, name, port=0, key=KEY):
         super().__init__(("127.0.0.1", port), Answer)
-        self.name, self.has, self.seen, self.mode = name, json.loads(json.dumps(START[name])), [], ""
+        self.name, self.key, self.has, self.seen, self.mode = name, key, json.loads(json.dumps(START[name])), [], ""
         self.url = "http://127.0.0.1:%s" % self.server_port
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -47,11 +48,11 @@ class Answer(BaseHTTPRequestHandler):
         if path == "/api/v1/settings/public" and app.name == "seerr":
             return self.out(200, {"applicationTitle": "Seerr"})
         if path == "/initialize.json" and app.name in ("radarr", "sonarr"):
-            return self.out(200, {"apiKey": KEY}) if app.mode == "open" else self.out(302, Location="/login")
-        if app.mode not in ("", "open") and not (app.mode == "login" and self.headers.get("Authorization") == "Bearer " + KEY):
+            return self.out(200, {"apiKey": app.key}) if app.mode == "open" else self.out(302, Location="/login")
+        if app.mode not in ("", "open") and not (app.mode == "login" and self.headers.get("Authorization") == "Bearer " + app.key):
             return {"moved": lambda: self.out(302, Location=getattr(app, "to", "/login")), "login": lambda: self.out(403, b"Forbidden"),
                     "broken": lambda: self.out(503, b"starting"), "html": lambda: self.out(200, b"<html>hello</html>")}[app.mode]()
-        if app.name != "qbit" and self.headers.get("X-Api-Key") != KEY:
+        if app.name != "qbit" and self.headers.get("X-Api-Key") != app.key:
             return self.out(403 if app.name == "seerr" else 401, {"error": "Unauthorized"})
         new, last = (json.loads(body) if body[:1] == b"{" else None), path.rsplit("/", 1)[-1]
         if app.name == "qbit":
@@ -81,7 +82,7 @@ class Answer(BaseHTTPRequestHandler):
             return self.out(200, {"appName": app.name.title(), "version": "5"})
         if path == "/api/v3/downloadclient":
             return self.out(200, app.has.get("clients", []))
-        for section in ("indexer", "downloadclient"):
+        for section in ("indexer", "downloadclient", "mediamanagement"):
             if "/config/" + section in path:
                 app.has[section] = new or app.has[section]
                 return self.out(200, app.has[section])

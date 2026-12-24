@@ -136,6 +136,8 @@ for words in (meta["errorMessage"], "qBittorrent lädt Metadaten herunter"):
     stuck_run([q(1, 0, **{**meta, "errorMessage": words})], {"D1": 0}); assert deletes(), "magnet without metadata, whatever language Sonarr speaks"
 stuck_run([q(1, 0, **{**meta, "errorMessage": None})], {"D1": 0}); assert not deletes(), "only waiting for a slot"
 stuck_run([q(1, 5 * G, movieId=1)], {"D1": 0}); assert not deletes(), "metadata just arrived"
+stuck_run([q(1, 9 * G, movieId=1)], {"D1": 0.2 * G}); assert not deletes(), "checked again and found damaged: it has a lot to do, that is not stuck"
+stuck_run([q(1, 5 * G + 1.6e7, movieId=1)], {"D1": 5 * G}); assert deletes(), "one bad piece is no progress"
 for state in ("paused", "queued", "completed", "downloadClientUnavailable"):
     stuck_run([q(1, 5 * G, status=state, movieId=1)], {"D1": 5 * G}); assert not deletes(), state
 stuck_run([q(1, 0, status="warning", movieId=1)], {"D1": 0}); assert not deletes(), "finished but not imported"
@@ -194,6 +196,19 @@ def show(n_have, n_miss):
 
 show(9, 1); p.do_series(9, "t", [1]); assert grabs() == ["ep10"]
 show(0, 3); p.do_series(9, "t", [1]); assert grabs() == ["pack"]
+
+# --- what was deleted here gets another copy, also a special or one Sonarr itself does not look for
+def special(**kw):
+    show(0, 1); data[("sonarr", "/api/v3/episode")][0].update(monitored=False, **kw); p.do_series(9, "t", [kw.get("seasonNumber", 1)]); return grabs()
+for kw in ({}, {"seasonNumber": 0, "airDateUtc": None}):
+    assert special(**kw) == []; p.replace([("sonarr", [q(1, 5 * G, seriesId=9, episodeId=1, seasonNumber=kw.get("seasonNumber", 1))])], "stalled, deleted and blocked", p.REPLACE)
+    assert special(**kw) == ["ep1"] and special(**kw) == [], "once, not forever"
+
+# --- what only waits in a delay profile is picked, what really downloads is not picked twice
+for ident, want in ((None, ["ep1"]), ("D", [])):
+    show(0, 1); data[("sonarr", "/api/v3/queue/details")] = [dict(episodeId=1, downloadId=ident)]; p.do_series(9, "t", [1]); assert grabs() == want
+    reset(); data.update({("radarr", "/api/v3/movie/4"): dict(title="M", year=2000, originalLanguage=EN), ("radarr", "/api/v3/queue/details"): [dict(movieId=4, downloadId=ident)],
+                          ("radarr", "/api/v3/release"): [rel("ep1", 50, 5)]}); p.do_movie(4, "t"); assert grabs() == want
 
 # --- few searches: the season search already lists the single episodes
 def searches(): return [c[3] for c in calls if c[2] == "/api/v3/release" and c[0] == "GET"]
@@ -259,14 +274,25 @@ p.UPGRADE_HOURS, p.upgrade_season = 6, real_season  # on for the rest of these t
 
 # --- which upgrade is next: wrong audio first, nothing that is downloading or was checked lately
 reset()
-data[("radarr", "/api/v3/movie")] = [dict(id=i, monitored=i != 5, originalLanguage=EN, movieFile=f) for i, f in
+data[("radarr", "/api/v3/movie")] = [dict(id=i, path="/m/%d/M" % i, monitored=i != 5, originalLanguage=EN, movieFile=f) for i, f in
                                      ((1, file(res=480)), (2, file(audio="ger")), (3, file(audio="ger")), (4, file(res=1080)), (5, file(audio="ger")))]
-data[("sonarr", "/api/v3/series")] = [dict(id=9, monitored=True, originalLanguage=EN)]
+data[("sonarr", "/api/v3/series")] = [dict(id=9, path="/tv/S", monitored=True, originalLanguage=EN)]
+def ready(app, recycle="/bin", *full): data.update({(app, "/api/v3/config/mediamanagement"): {"recycleBin": recycle}, (app, "/api/v3/rootfolder"): [dict(path=x, freeSpace=None if x in full else 2000 * G) for x in ("/m/1", "/m", "/tv")]})
+ready("radarr"); ready("sonarr")
 data[("sonarr", "/api/v3/episodefile")] = [file(1, season=2), file(2, season=0)]
 assert p.next_upgrade({("radarr", "D"): [dict(movieId=2)]}, [])[2:] == ("up-movie", 3, None)
 st = p.load_state(); st["checked"] = {"radarr:%d" % i: time.time() for i in (1, 2, 3)}; p.save_state(st)
 assert p.next_upgrade({}, [])[2:] == ("up-series", 9, [2])
 assert p.next_upgrade({("sonarr", "D"): [dict(seriesId=9)]}, []) is None
+st["checked"] = {}; p.save_state(st); data.update({(a, "/api/v3/queue"): {"records": []} for a in ("radarr", "sonarr")})
+ready("radarr", "/bin", "/m"); assert p.next_upgrade({}, [])[2:] == ("up-movie", 1, None), "the wrong ones are on a full disk, this one is not"
+ready("radarr", ""); assert p.next_upgrade({}, [])[2:] == ("up-series", 9, [2]) and p.now_page()["no_bin"] == ["radarr"], "Radarr has no recycle bin: Sonarr gets its turn, and the page says it"
+ready("radarr", "/bin", "/m/1", "/m", "/tv"); p.next_upgrade({}, []); assert p.now_page()["no_bin"] == [] and p.now_page()["low_disk"]
+data[("radarr", "/api/v3/movie")][1]["path"] = "/m4k/M"; ready("radarr", "/bin", "/m/1"); assert not p.now_page()["down"] and p.next_upgrade({}, [])[3] == 3, "/m has room, that says nothing about /m4k"
+data.update({(a, x): {"records": []} for a in ("radarr", "sonarr") for x in ("/api/v3/wanted/missing", "/api/v3/log")}); p.last_upgrade = time.time(); p.replace_stuck({}); p.jobs.queue.clear()
+ready("radarr", ""); p.next_upgrade({}, []); p.remember({"item": "x", "result": "y"}); told_ = len(p.recent); p.tick(); assert not queued() and p.now_page()["no_bin"] == ["radarr"] and len(p.recent) == told_, "said once, not every round"
+p.UPGRADE_HOURS = 0; assert not p.now_page()["no_bin"]; p.UPGRADE_HOURS = 6
+ready("radarr"); p.tick(); assert queued() and not p.now_page()["no_bin"], "a bin was set: the next round sees it, not only after six hours"
 
 # --- after a stall the most-seeded copy wins, otherwise the median still does
 packs = True
@@ -289,6 +315,7 @@ for prio, want in ((p.REPLACE, "big"), (p.BACKGROUND, "middle")):
     data[("radarr", "/api/v3/movie/4")] = {**movie, "hasFile": True, "movieFile": file(1)}; assert run("up-movie", 4) == [want]
 
 # --- missing: backoff, cap, new episodes first, queued ones skipped
+assert [p.next_search(dict(last=0, n=n)) / 3600 for n in (1, 2, 3, 5000)] == [6, 12, 24, 24], "years of trying break nothing"
 reset()
 now = p.datetime.now(p.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 data[("radarr", "/api/v3/wanted/missing")] = {"records": [dict(id=i, isAvailable=i != 3) for i in range(1, 12)]}
@@ -394,11 +421,11 @@ data.update({("radarr", "/api/v3/queue"): {"records": []}, ("sonarr", "/api/v3/q
 about_sonarr = {"searched": {"sonarr:9:1": dict(title="Halo S01", last=1, n=3)}, "downloads": {"sonarr:D1": dict(left=5, since=1, seen=2)}, "checked": {}}
 p.save_state(about_sonarr); p.last_round = 0; p.last_upgrade = time.time(); p.tick()
 assert queued() == [("movie", 5, None)] and p.load_state() == about_sonarr and p.last_round
-p.WAIT_FOR = "Site A"
+p.WAIT_FOR = "Site A"; ready("radarr"); ready("sonarr")
 for half in ("/api/v3/wanted/missing", "/api/v3/log", "/api/v3/series", "/api/v3/episodefile"):  # the queue answers, this does not
     data.update({("sonarr", x): {"records": []} for x in ("/api/v3/queue", "/api/v3/wanted/missing", "/api/v3/log")})
-    data.update({("sonarr", "/api/v3/series"): [dict(id=9, monitored=True)], ("sonarr", "/api/v3/episodefile"): [], ("sonarr", half): gone,
-                 ("radarr", "/api/v3/movie"): [dict(id=6, monitored=True, originalLanguage=EN, movieFile=file(1))]})
+    data.update({("sonarr", "/api/v3/series"): [dict(id=9, path="/tv/S", monitored=True)], ("sonarr", "/api/v3/episodefile"): [], ("sonarr", half): gone,
+                 ("radarr", "/api/v3/movie"): [dict(id=6, path="/m/6/M", monitored=True, originalLanguage=EN, movieFile=file(1))]})
     p.last_upgrade = 0; p.save_state({"searched": {}, "downloads": {}, "checked": {}}); p.tick(); assert queued() == [("movie", 5, None), ("up-movie", 6, None)], half
 data[("radarr", "/api/v3/queue")] = data[("sonarr", "/api/v3/queue")] = gone; p.last_round = 0; p.tick(); assert p.last_round == 0 and not queued(), "both away: /status has to turn red"
 p.WAIT_FOR = ""
@@ -433,6 +460,8 @@ import io as p_io
 reset()
 assert click({"do": "check"}, mark=None) == click({"do": "check"}, host="evil.example.com") == 403 and p.jobs.empty(), "another website"
 assert p.at_home("localhost:1") and p.at_home("[::1]:1") and p.at_home("nas.local") and p.at_home("nas.home") and p.at_home("100.100.1.1") and not p.at_home("8.8.8.8:1") and not p.at_home("") and not p.at_home("a.b.com")
+t0 = time.time(); assert not p.at_home("a" * 60000 + "!") and time.time() - t0 < .5, "a very long name costs nothing"
+assert not any(map(p.at_home, ("134744072", "0x8080808", "8.8.2056", "a.com\\.local", "a.com%2f.lan", "a.com/.lan"))) and all(map(p.at_home, ("my-nas", "nas_2:80", "x.home.arpa", "[fd00::1]:80")))
 data.update({(a, "/api/v3/queue"): {"records": []} for a in ("radarr", "sonarr")}); data.update({(a, "/api/v3/history" + x): y for a in ("radarr", "sonarr") for x, y in (("", {"records": []}), ("/since", []))})
 def visit(path, who="192.168.1.9", host="192.168.1.5"): page.path, page.client_address, page.headers = path, (who, 1), {"Host": host}; page.do_GET(); return page.code
 real_raw, p.raw = p.raw, lambda *a, **kw: b"jpg"  # a poster
@@ -464,7 +493,10 @@ assert click({"do": "settings", "set": {"PAUSED": False}}) == 200 and p.jobs.get
 
 # --- how long to share: qBittorrent hears it first, and only ever stops a download (the importing app deletes it)
 sent, real = [], p.urllib.request.urlopen
-p.urllib.request.urlopen = lambda r, timeout: sent.append((r.full_url, p.json.loads(p.urllib.parse.parse_qs(r.data.decode())["json"][0]))) or p_io.BytesIO()
+def qbit(r, timeout):
+    if not r.data: return p_io.BytesIO(b'{"max_seeding_time_enabled": true, "max_seeding_time": 20160, "max_ratio_act": 1}')
+    sent.append((r.full_url, p.json.loads(p.urllib.parse.parse_qs(r.data.decode())["json"][0]))); return p_io.BytesIO()
+p.urllib.request.urlopen = qbit
 share = lambda days: click({"do": "settings", "set": {"SHARE_DAYS": days}})
 assert p.SHARE_DAYS == 0 and share(3) == 200 and p.SHARE_DAYS == 3 == p.load(p.SETTINGS_FILE, {})["SHARE_DAYS"]
 assert sent == [("http://qbit/api/v2/app/setPreferences", {"max_seeding_time_enabled": True, "max_seeding_time": 4320, "max_ratio_act": 0})]
@@ -519,30 +551,33 @@ R.mode = ""; assert kept() == {} and R.has["indexer"]["rssSyncInterval"] == 60, 
 p.save = full; assert "disk" in connect("radarr", R.url) and R.has["indexer"]["rssSyncInterval"] == 60, "what cannot be kept is not started"; p.save = real_save
 assert connect("radarr", " " + R.url[7:] + "/ ", " " + KEY + "\n") == "ok" and kept() == {"radarr": {"url": R.url, "key": KEY}}
 assert os.stat(p.LINKS_FILE).st_mode & 0o77 == 0, "only SeedPicker may read the keys"
-assert R.has == {"indexer": {"id": 1, "rssSyncInterval": 0, "other": 5}, "downloadclient": {"id": 1, "autoRedownloadFailed": False}}
+assert R.has == {"indexer": {"id": 1, "rssSyncInterval": 0, "other": 5}, "downloadclient": {"id": 1, "autoRedownloadFailed": False}, "mediamanagement": fake_apps.BIN}
 def before(app, section, url): return p.load(p.BEFORE_FILE, {}).get("%s/%s %s" % (app, section, url))
 assert before("radarr", "indexer", R.url) == {"rssSyncInterval": 60} and before("radarr", "downloadclient", R.url) == {"autoRedownloadFailed": True}
 p.run_job(p.jobs.get()); assert queued() == [("tick", None, None)] and p.connected() == ["radarr"]; p.tick()  # one of the two is enough
 assert connect("sonarr", S.url) == "ok" and not [x for x in S.seen if x[0] == "PUT"], "nothing to change"
 # the saved key stays with its address
-other = fake_apps.App("radarr")
+other = fake_apps.App("radarr", key="f" * 32)
 assert "never sent to a new address" in connect("radarr", other.url, "") and {x[2] for x in other.seen} == {None}
 assert connect("radarr", R.url, "") == "ok" and p.links["radarr"]["key"] == KEY
 # a new address is another library: nothing kept or queued for the old one is used
 reset(); p.names[("radarr", 1)] = "x"; p.save(p.EVENTS_FILE, {"radarr": [1], "sonarr": [2]})
-p.save_state({"searched": {"radarr:1": {}, "sonarr:1:1": {}}, "downloads": {}, "checked": {"radarr:1": 5}}); p.put(p.BACKGROUND, "movie", 1)
-assert connect("radarr", other.url) == "ok"; p.run_job(p.jobs.get())
-assert queued() == [("tick", None, None)] and not p.names and p.load(p.EVENTS_FILE, {}) == {"sonarr": [2]}
+p.save_state({"searched": {"radarr:1": {}, "sonarr:1:1": {}}, "downloads": {}, "checked": {"radarr:1": 5}}); p.put(p.BACKGROUND, "movie", 1); p.put(p.REPLACE, "swap", ("radarr", "D"))
+p.put(p.REPLACE, "swap", ("sonarr", "D")); p.put(p.BACKGROUND, "series", 9, [1]); p.put(p.REQUEST, "seerr-movie", 7)
+assert connect("radarr", other.url, other.key) == "ok"; p.put(p.HAND, "moved", "sonarr"); p.run_job(p.jobs.get())
+assert queued() == [("moved", "sonarr", None), ("seerr-movie", 7, None), ("tick", None, None), ("swap", ("sonarr", "D"), None), ("series", 9, [1])], "what the other app and a request wait for stays"
+assert not p.names and p.load(p.EVENTS_FILE, {}) == {"sonarr": [2]}
 assert p.load_state() == {"searched": {"sonarr:1:1": {}}, "downloads": {}, "checked": {}}
 assert connect("radarr", R.url) == "ok"
 # qBittorrent: more room, never less
 Q.mode = "login"; assert "needs an API key" in connect("qbit", Q.url, "") and "not accepted" in connect("qbit", Q.url, "wrong"); Q.mode = "html"; assert "not qBittorrent" in connect("qbit", Q.url, ""); Q.mode = ""
-assert connect("qbit", Q.url, "") == "ok" and Q.has == {"max_active_downloads": 24, "max_active_uploads": -1, "max_active_torrents": -1, "save_path": "/x"}
+own = {k: Q.has[k] for k in ("max_seeding_time_enabled", "max_seeding_time", "max_ratio_act")}
+assert connect("qbit", Q.url, "") == "ok" and Q.has == {"max_active_downloads": 24, "max_active_uploads": -1, "max_active_torrents": -1, "save_path": "/x", **own}
 for had in (50, -1): Q.has["max_active_downloads"] = had; assert connect("qbit", Q.url, "") == "ok" and Q.has["max_active_downloads"] == had
 # or with a login: its own API key, which goes nowhere else either
 Q.mode, Q.has["max_active_downloads"] = "login", 3; assert connect("qbit", Q.url) == connect("qbit", Q.url, "") == "ok" and Q.has["max_active_downloads"] == 24 and kept()["qbit"]["key"] == KEY
-p.share(3); assert Q.has["max_seeding_time"] == 4320 and p.client() is not None
-Q2 = fake_apps.App("qbit"); assert connect("qbit", Q2.url, "") == "ok" and {x[2] for x in Q2.seen} == {None}; Q.mode = ""; assert connect("qbit", Q.url, "") == "ok"
+p.share(3, p.links["qbit"]); p.share(7, p.links["qbit"]); assert Q.has["max_seeding_time"] == 10080 and before("qbit", "sharing", Q.url) == own and p.client() is not None
+p.SHARE_DAYS = 3; Q2 = fake_apps.App("qbit"); assert connect("qbit", Q2.url, "") == "ok" and {x[2] for x in Q2.seen} == {None} and Q2.has["max_seeding_time"] == 4320, "another qBittorrent hears it too"; p.SHARE_DAYS = 0; Q.mode = ""; assert connect("qbit", Q.url, "") == "ok"
 # Seerr: it has to reach SeedPicker before anything is changed, and what it told somebody else is not lost by accident
 p.TOKEN = ""
 assert "cannot reach SeedPicker" in connect("seerr", seerr.url, me="http://127.0.0.1:9") and not seerr.has["webhook"]["enabled"] and "seerr" not in kept()
@@ -554,7 +589,7 @@ assert connect("seerr", seerr.url, replace=True) == "ok" and connect("seerr", se
 hook = seerr.has["webhook"]
 assert hook["enabled"] and hook["types"] == 132 and hook["options"]["webhookUrl"] == ME + "/seerr" and hook["options"]["authHeader"] == p.TOKEN == kept()["token"] and len(p.TOKEN) == 32
 assert "other" in before("seerr", "webhook", seerr.url)["options"]["webhookUrl"] and before("seerr", "radarr", seerr.url) == [0]
-assert [x["preventSearch"] for x in seerr.has["radarr"]] == [True, True] and seerr.has["radarr"][0]["name"] == "Films"
+assert [x["preventSearch"] for x in seerr.has["radarr"]] == [True, False] and seerr.has["radarr"][0]["name"] == "Films", "the 4K server is not connected here, so Seerr goes on searching in it"
 def request(token):  # what Seerr makes of the template when somebody asks for a film
     body = hook["options"]["jsonPayload"]
     for k, v in {"notification_type": "MEDIA_APPROVED", "media_type": "movie", "media_tmdbid": "7", "media_tvdbid": "", "media": "media", "extra": "extra"}.items(): body = body.replace("{{%s}}" % k, v)
@@ -571,18 +606,28 @@ assert connect("radarr", R.url) == "ok" and R.has["indexer"]["rssSyncInterval"] 
 p.DRY_RUN = False
 # undo: every server gets back what it had itself, also after it got another address
 import runpy, sys, contextlib
-def undo():
-    sys.argv = ["arr_settings.py", "--undo"]
+def undo(arg="--undo"):
+    sys.argv = ["arr_settings.py", arg]
     with contextlib.redirect_stdout(p_io.StringIO()) as said: runpy.run_path(os.path.join(p.HERE, "arr_settings.py"))
-    assert "NOT SAVED" not in said.getvalue()
+    assert "NOT" not in said.getvalue()
 def every_(app): return app.has["indexer"]["rssSyncInterval"]
 other.has["indexer"]["rssSyncInterval"] = 15; other.has["downloadclient"]["autoRedownloadFailed"] = True; os.remove(p.BEFORE_FILE); R.has["indexer"]["rssSyncInterval"] = 60
-assert connect("radarr", R.url) == connect("radarr", other.url) == "ok" and every_(other) == 0; undo(); assert every_(other) == 15 and every_(R) == 0
-renamed = R.url.replace("127.0.0.1", "localhost"); assert connect("radarr", R.url) == connect("radarr", renamed) == "ok"; undo(); assert every_(R) == 60
-hook.update(enabled=True); hook["options"]["webhookUrl"] = "http://other:8123/hook"; Q.has.update(max_active_downloads=3, max_active_uploads=3)
+assert connect("radarr", R.url) == connect("radarr", other.url, other.key) == "ok" and every_(other) == 0; undo(); assert every_(other) == 15 and every_(R) == 0
+renamed = R.url.replace("127.0.0.1", "localhost"); assert connect("radarr", R.url) == "ok"
+undo("/data/old/"); assert R.has["mediamanagement"] == {"id": 1, "recycleBin": "/data/old/radarr", "recycleBinCleanupDays": 14}
+assert connect("radarr", renamed) == "ok"; undo(); assert every_(R) == 60 and R.has["mediamanagement"] == fake_apps.BIN, "the recycle bin too, though it was set at the old address"
+hook.update(enabled=True); hook["options"]["webhookUrl"] = "http://other:8123/hook"; Q.has.update(max_active_downloads=3, max_active_uploads=3, **own)
 seerr.has["radarr"][0]["preventSearch"] = False
 assert connect("seerr", seerr.url, replace=True) == connect("qbit", Q.url, "") == "ok" and seerr.has["radarr"][0]["preventSearch"] and Q.has["max_active_downloads"] == 24
-undo(); assert "other" in seerr.has["webhook"]["options"]["webhookUrl"] and [x["preventSearch"] for x in seerr.has["radarr"]] == [False, True] and Q.has["max_active_downloads"] == 3
+p.share(3, p.links["qbit"]); assert {k: Q.has[k] for k in own} != own
+undo(); assert {k: Q.has[k] for k in own} == own; assert "other" in seerr.has["webhook"]["options"]["webhookUrl"] and [x["preventSearch"] for x in seerr.has["radarr"]] == [False, False] and Q.has["max_active_downloads"] == 3
+# a server added to Seerr later is noted down too, and one app that is off does not keep the others from getting theirs back
+assert connect("seerr", seerr.url, replace=True) == "ok"; seerr.has["radarr"][1]["apiKey"] = KEY; assert connect("seerr", seerr.url) == "ok"
+assert before("seerr", "radarr", seerr.url) == [0, 1] and [x["preventSearch"] for x in seerr.has["radarr"]] == [True, True]
+R.mode = "broken"
+try: undo(); assert False, "it has to say that something is left"
+except SystemExit as e: assert "Radarr" in str(e) and "Seerr" not in str(e) and "before you remove SeedPicker" in str(e)
+R.mode = ""; assert [x["preventSearch"] for x in seerr.has["radarr"]] == [False, False]; undo(); seerr.has["radarr"][1]["apiKey"] = "4k"
 # one button connects whatever needs no key, and one key the rest
 def fresh(*still): p.links = {a: p.links[a] if a in still else {"url": "", "key": ""} for a in p.NAMES}; [f.seen.clear() for f in fakes.values()]
 def rest(host="127.0.0.1", **more): assert click({"do": "connect", "rest": True, "host": host, "me": ME, **more}) == 200 and page.obj["ok"] and KEY not in p.json.dumps(page.obj); return [a for a in p.NAMES if p.links[a]["url"]]
@@ -593,17 +638,17 @@ fresh(); R.mode = "open"; assert rest() == ["radarr", "qbit"] and p.links["radar
 typed = {"app": "seerr", "url": seerr.url, "key": KEY, "replace": True}
 fresh(); assert rest(**typed) == list(p.NAMES) and p.links["radarr"]["url"] == R.url and p.links["sonarr"] == {"url": S.url, "key": KEY}, "by the address Seerr has, or where it was found"
 assert every_(R) == every_(S) == 0 and Q.has["max_active_downloads"] == 24
-fresh(); assert connect("radarr", other.url) == "ok" and rest(**typed) == list(p.NAMES) and p.links["radarr"]["url"] == other.url, "what is connected stays as it is"
+fresh(); assert connect("radarr", other.url, other.key) == "ok" and rest(**typed) == list(p.NAMES) and p.links["radarr"]["url"] == other.url, "what is connected stays as it is"
 fresh("seerr"); assert rest(**{**typed, "key": ""}) == ["qbit", "seerr"] and {x[2] for x in R.seen + S.seen} == {None}, "a saved key opens nothing else"
 fresh(); names_asked.clear(); assert rest("evil.example.com") == [] and "evil.example.com" not in names_asked
 fresh(); assert connect("sonarr", S.url) == "ok" and click({"do": "connect", **typed, "me": ME, "host": "127.0.0.1"}) == 200 and not p.links["radarr"]["url"], "only when asked to"
 S.has["clients"] = [{"implementation": "Sabnzbd", "fields": []}, {"implementation": "QBittorrent", "fields": [{"name": "host", "value": "127.0.0.1"}, {"name": "port", "value": Q.server_port}, {"name": "useSsl"}, {"name": "urlBase"}]}]
 fresh("sonarr"); assert rest("") == ["sonarr", "qbit"] and p.links["qbit"]["url"] == Q.url, "Sonarr knows where qBittorrent is"
 S.has["clients"] = [{"implementation": "QBittorrent", "fields": []}]; fresh("sonarr"); assert rest() == ["sonarr", "qbit"], "an odd answer stops nothing"
-# a proxy that Docker is set up with gets nothing, and a line break in a key neither breaks nor shows it
-code = "import picker as p; print([p.links['radarr']['key']] + [x.proxies for x in p.urllib.request._opener.handlers if hasattr(x, 'proxies')])"
+# a proxy that Docker is set up with gets nothing, a line break in a key neither breaks nor shows it, and the page's own name may be a whole address
+code = "import picker as p; print([p.PAGE_HOST, p.links['radarr']['key']] + [x.proxies for x in p.urllib.request._opener.handlers if hasattr(x, 'proxies')])"
 import subprocess
-assert subprocess.run([sys.executable, "-B", "-c", code], cwd=p.HERE, capture_output=True, text=True, env={**os.environ, "DATA_DIR": "/nowhere", "http_proxy": "http://127.0.0.1:9", "RADARR_KEY": "abc\n"}).stdout == "['abc']\n"
+assert subprocess.run([sys.executable, "-B", "-c", code], cwd=p.HERE, capture_output=True, text=True, env={**os.environ, "DATA_DIR": "/nowhere", "http_proxy": "http://127.0.0.1:9", "RADARR_KEY": "abc\n", "PAGE_HOST": "https://Seed.Example.com:443/"}).stdout == "['seed.example.com', 'abc']\n"
 p.api, p.links, p.USUAL, socket.getaddrinfo = fake, was_links, usual, real_lookup
 
 # --- answers that are cut off, or a page instead of data

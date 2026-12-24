@@ -2,7 +2,7 @@
 <h1 align="center">SeedPicker</h1>
 <p align="center"><b>Radarr and Sonarr find your films and shows.<br>SeedPicker makes sure they actually arrive.</b></p>
 <p align="center">One command, one button, done. About 25 MB of memory.</p>
-<p align="center"><a href="https://buymeacoffee.com/octaarch">☕ Buy me a coffee</a></p>
+<p align="center"><a href="https://buymeacoffee.com/octaarch"><img src="pictures/coffee.png" width="360" alt="Buy me a coffee"></a></p>
 
 You know how it goes. You ask for a film and get a 60 GB file. Or the download sits at 0% for three days because nobody shares it anymore, and you only find out on movie night.
 
@@ -17,7 +17,7 @@ You need Docker, Radarr or Sonarr, and qBittorrent. Seerr is optional, but it ma
 **1. Start it.** Paste this on your server:
 
 ```bash
-docker run -d --name seedpicker --restart unless-stopped -p 30360:8080 -v seedpicker:/data --add-host host.docker.internal:host-gateway ghcr.io/octaarch/seedpicker
+docker run -d --name seedpicker --restart unless-stopped -p 0.0.0.0:30360:8080 -v seedpicker:/data --add-host host.docker.internal:host-gateway ghcr.io/octaarch/seedpicker
 ```
 
 **2. Open `http://your-server:30360` and press "Connect my apps".** It finds them by itself.
@@ -38,7 +38,7 @@ services:
   seedpicker:
     image: ghcr.io/octaarch/seedpicker
     container_name: seedpicker
-    ports: ["30360:8080"]
+    ports: ["0.0.0.0:30360:8080"]
     volumes: ["seedpicker:/data"]
     extra_hosts: ["host.docker.internal:host-gateway"]
     restart: unless-stopped
@@ -94,7 +94,8 @@ You would rather have the quickest download, whatever its size? That's one click
 
 - **It takes over the choosing.** Once connected, Radarr and Sonarr stop picking copies on their own. You can undo that at any time, see [Remove it](#remove-it).
 - **Only for torrents,** with qBittorrent. Usenet downloads are left alone.
-- **Keep it at home.** The page has no login, so anyone in your home network can press its buttons. It turns away visitors from the internet, but still don't open its port to them. On a rented server, use a VPN to reach it.
+- **Keep it at home.** The page has no login, so anyone in your home network can press its buttons. It turns away visitors from the internet, but still don't open its port to them.
+- **On a rented server,** write `127.0.0.1` instead of `0.0.0.0` in step 1. Docker opens a port past most firewalls, and this keeps it shut. Then reach the page through an SSH tunnel. With a VPN, write the server's VPN address there instead.
 - **An app wasn't found?** Open Settings, press **Connect** next to it and type the address you normally open it with, like `http://192.168.1.10:7878`. Don't use `localhost`: inside Docker, that means SeedPicker itself.
 - **qBittorrent asks for a login?** From version 5.2 you can give SeedPicker its API key. With an older version, let your home network in without a login. Both are in qBittorrent's options, under WebUI.
 - **You open the page with your own name for it,** like `seedpicker.example.com`? Add `-e PAGE_HOST=seedpicker.example.com` to the command, or the page stays empty there. If that name also works outside your home, put a login in front of it.
@@ -116,6 +117,8 @@ First give your apps their old settings back. Don't skip this, or Radarr and Son
 docker exec seedpicker python arr_settings.py --undo
 ```
 
+If one of them did not answer, it says so. Start that app and run it again.
+
 Then remove SeedPicker and its settings:
 
 ```bash
@@ -124,7 +127,9 @@ docker rm -f seedpicker && docker volume rm seedpicker
 
 ## Buy me a coffee
 
-SeedPicker is free. If it saved your movie night, you can [buy me a coffee](https://buymeacoffee.com/octaarch). ☕
+SeedPicker is free. If it saved your movie night, a coffee keeps it going.
+
+<p align="center"><a href="https://buymeacoffee.com/octaarch"><img src="pictures/coffee.png" width="360" alt="Buy me a coffee"></a></p>
 
 Found a bug, or have an idea? [Tell me here](https://github.com/OctaArch/seedpicker/issues). If it's about security, [tell me in private](https://github.com/OctaArch/seedpicker/security/advisories/new).
 

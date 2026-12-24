@@ -426,7 +426,8 @@ function sentence() {
   if (!now) return ["Reading your downloads"];
   const s = now.settings, d = now.downloads, blocked = d.filter(x => x.state === "blocked" || x.state === "failed"), stuck = d.filter(isStuck).length;
   const swapped = (earlier?.downloads || []).filter(x => x.result === "stalled" && Date.now() - Date.parse(x.end) < 864e5).length;
-  const rest = now.resting && !s.PAUSED ? "A search site asked for a break, so new searches wait up to an hour. " : now.dry_run ? "Test mode is on: nothing is really downloaded or deleted. " : now.low_disk ? "The disk is nearly full, so better copies have to wait. " : "";
+  const rest = now.resting && !s.PAUSED ? "A search site asked for a break, so new searches wait up to an hour. " : now.dry_run ? "Test mode is on: nothing is really downloaded or deleted. " : now.low_disk ? "The disk is nearly full, so better copies have to wait. "
+    : now.no_bin.length ? `Better copies wait until ${list(now.no_bin.map(appName))} ${now.no_bin.length > 1 ? "have" : "has"} a recycling bin for the old files. It is in the settings there, under Media Management, once you press Show Advanced. ` : "";
   if (s.PAUSED) return ["SeedPicker is paused", "Running downloads continue, but nothing is searched, picked or swapped.", "off", h("button", { onclick: () => set({ PAUSED: false }, "Running again") }, "Start again")];
   if (!library()) return ["Connect your apps to begin", "SeedPicker finds them by itself. From then on it chooses the copies instead of Radarr and Sonarr, and qBittorrent may run more downloads at once.", "",
     !wire && h("button", { onclick: e => connectAll(e.currentTarget) }, "Connect my apps")];
@@ -665,7 +666,7 @@ function drawSettings() {
         h(".langs", { role: "group", "aria-label": "Which languages do you watch in?" }, (allLangs ? spoken : spoken.filter(l => s.SPOKEN.includes(l))).map(l => h("label", null, h("input", { type: "checkbox", "data-f": l, checked: s.SPOKEN.includes(l),
           onchange: e => { const next = now.choices.SPOKEN.filter(x => x === l ? e.target.checked : s.SPOKEN.includes(x)); if (next.length) return set({ SPOKEN: next }); e.target.checked = true; say("Keep at least one language"); } }), l)),
           !allLangs && h("button.quiet", { onclick: () => { allLangs = true; draw(spoken.find(l => !s.SPOKEN.includes(l))); } }, "Add a language"))),
-      setting("Swap poor copies for better ones?", "When this is on, it checks your library little by little, and keeps the old file in the recycle bin.",
+      setting("Swap poor copies for better ones?", "When this is on, it checks your library little by little. The old file goes to the recycling bin, so Radarr and Sonarr need to have one.",
         toggle("Swap poor copies for better ones?", "up", s.UPGRADE_HOURS > 0, "Yes", "No", on => set({ UPGRADE_HOURS: on ? 6 : 0 })),
         h(".sub", null, "A copy is poor when it is below", choice("POOR_BELOW", "A copy is poor when it is below", x => ({ 480: "DVD quality (480p)", 720: "HD (720p)", 1080: "Full HD (1080p)" })[x] || `${x}p`),
           "Only while the disk has at least", choice("MIN_FREE_GB", "Only while the disk has at least", x => `${x >= 1000 ? x / 1000 + " TB" : x + " GB"} free`)))),

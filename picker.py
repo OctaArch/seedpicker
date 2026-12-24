@@ -77,7 +77,7 @@ MIN_FREE_GB = env("MIN_FREE_GB", 300.0)
 ADD_DELAY = env("ADD_DELAY", 45)
 DATA = env("DATA_DIR", "/data")
 PORT = env("PORT", 8080)
-PAGE_HOST = os.environ.get("PAGE_HOST", "")  # only when the page has a name of its own, like seedpicker.example.com
+PAGE_HOST = urllib.parse.urlsplit(with_http(os.environ.get("PAGE_HOST", ""))).hostname or ""  # only when the page has a name of its own, like seedpicker.example.com
 WAIT_FOR = os.environ.get("WAIT_FOR", "")  # a search site, as Radarr and Sonarr name it: background searches wait while its hourly limit is reached
 PAUSED = False
 
@@ -365,7 +365,8 @@ def do_movie(movie_id, reason, mode=None):
     title = "%s (%s)" % (m.get("title"), m.get("year"))
     if m.get("hasFile"):
         return remember({"app": "radarr", "item": title, "result": "has file", "reason": reason})
-    if api("radarr", "GET", "/api/v3/queue/details", {"movieId": movie_id}):
+    # without an id it only waits in a delay profile, and with their own searching off nobody else would ever pick it
+    if any(q.get("downloadId") for q in api("radarr", "GET", "/api/v3/queue/details", {"movieId": movie_id}) or []):
         return remember({"app": "radarr", "item": title, "result": "already downloading", "reason": reason})
     searched(key, title)
     releases = search("radarr", movieId=movie_id)
@@ -374,6 +375,9 @@ def do_movie(movie_id, reason, mode=None):
 
 
 # ---------------------------------------------------------------- series
+lost: set = set()  # episodes whose download was deleted here: those get another copy even when Sonarr itself would not look for one
+
+
 def for_episode(releases, e):
     return [r for r in releases if not r.get("fullSeason") and e["episodeNumber"] in (r.get("mappedEpisodeNumbers") or [])]
 
@@ -382,19 +386,18 @@ def do_series(series_id, reason, seasons=None, mode=None):
     s = api("sonarr", "GET", "/api/v3/series/%s" % series_id)
     title = s.get("title")
     eps = api("sonarr", "GET", "/api/v3/episode", {"seriesId": series_id})
-    queued = {q.get("episodeId") for q in api("sonarr", "GET", "/api/v3/queue/details", {"seriesId": series_id}) or []}
+    queued = {q.get("episodeId") for q in api("sonarr", "GET", "/api/v3/queue/details", {"seriesId": series_id}) or [] if q.get("downloadId")}
+    again = lost & {e["id"] for e in eps if not seasons or e["seasonNumber"] in seasons}
+    lost.difference_update(again)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     missing, have = {}, {}
     for e in eps:
         if e.get("hasFile") or e["id"] in queued:
             have[e["seasonNumber"]] = have.get(e["seasonNumber"], 0) + 1
-        if e["seasonNumber"] == 0 or not e.get("monitored") or e.get("hasFile"):
+        if e.get("hasFile") or e["id"] in queued or (seasons and e["seasonNumber"] not in seasons):
             continue
-        if not e.get("airDateUtc") or e["airDateUtc"] > now or e["id"] in queued:
-            continue
-        if seasons and e["seasonNumber"] not in seasons:
-            continue
-        missing.setdefault(e["seasonNumber"], []).append(e)
+        if e["id"] in again or (e["seasonNumber"] and e.get("monitored") and e.get("airDateUtc") and e["airDateUtc"] <= now):
+            missing.setdefault(e["seasonNumber"], []).append(e)
     if not missing:
         return remember({"app": "sonarr", "item": title, "result": "nothing missing", "reason": reason})
     for season in sorted(missing):
@@ -499,8 +502,9 @@ def replace_stuck(downloads, down=()):
         size, left = recs[0].get("size") or 0, recs[0].get("sizeleft") or 0
         key = "%s:%s" % (app, did)
         mark = st["downloads"].get(key)
-        # a trickle is a stall too: 1% or 100 MB (28 KB/s over an hour) counts as progress
-        moved = mark and size and (not mark["left"] or mark["left"] - left >= min(0.01 * size, 1e8, fair))
+        # a trickle is a stall too: 1% or 100 MB (28 KB/s over an hour) counts as progress. So does more left than before: a file that was
+        # checked again and found damaged starts from there
+        moved = mark and size and (not mark["left"] or abs(mark["left"] - left) >= min(0.01 * size, 1e8, fair))
         # not watched for 3 rounds (NAS or SeedPicker was off): the clock starts over
         if not mark or moved or now - mark.get("seen", 0) > 3 * TICK_MINUTES * 60:
             mark = {"left": left, "since": now}
@@ -528,6 +532,7 @@ def replace(unwanted, why, prio):
         if app == "radarr":
             todo["radarr:%s" % q.get("movieId")] = ("movie", q.get("movieId"), None)
         else:
+            lost.update(r.get("episodeId") for r in recs)
             for n in sorted({r["seasonNumber"] for r in recs if r.get("seasonNumber") is not None}):
                 todo["sonarr:%s:%s" % (q.get("seriesId"), n)] = ("series", q.get("seriesId"), [n])
     soon = time.time() + 20  # let the *arr drop them from its queue first
@@ -542,7 +547,7 @@ def replace(unwanted, why, prio):
 # ---------------------------------------------------------------- missing titles
 def next_search(s):
     """An hour for a new episode, otherwise a longer wait after each try."""
-    return s["last"] + (1 if s.get("new") else min(SWEEP_HOURS * 2 ** (s["n"] - 1), 24)) * 3600 if s else 0
+    return s["last"] + (1 if s.get("new") else min(SWEEP_HOURS * 2 ** min(s["n"] - 1, 9), 24)) * 3600 if s else 0
 
 
 def queue_missing(downloads, down):
@@ -589,14 +594,33 @@ def better(pick, f, original):
     return resolution(pick) > resolution(f) or (wrong_audio(f, original) and resolution(pick) >= resolution(f))
 
 
+cannot: dict = {}  # app: why no better copy may land there now
+
+
+def may_upgrade(app):
+    """The folders where a better copy may land: with room for it, and in an app with a recycle bin for the old one."""
+    room, why = (), "no upgrade: set a recycle bin in %s first" % NAMES[app]
+    if api(app, "GET", "/api/v3/config/mediamanagement").get("recycleBin"):
+        roomy = [d["path"].rstrip("/\\") for d in api(app, "GET", "/api/v3/rootfolder") if (d.get("freeSpace") or 0) >= MIN_FREE_GB * GB]
+        room, why = tuple(x + slash for x in roomy for slash in "/\\"), "no upgrade: low disk space"  # /movies is not /movies4k
+    if room:
+        cannot.pop(app, None)
+    elif cannot.get(app) != why:
+        cannot[app] = why
+        remember({"app": app, "item": NAMES[app], "reason": "upgrade", "result": why})
+    return room
+
+
 def next_upgrade(downloads, down):
     """The poor movie or season that was checked longest ago, or None."""
     st = load_state()
     busy = {("radarr", r.get("movieId")) for (a, _), rs in downloads.items() if a == "radarr" for r in rs}
     busy |= {("sonarr", r.get("seriesId")) for (a, _), rs in downloads.items() if a == "sonarr" for r in rs}
     found = []  # (last check, audio is fine, key, kind, id, seasons)
-    fields = ("id", "monitored", "originalLanguage", "name", "movieFile", "quality", "resolution", "mediaInfo", "audioLanguages")
-    library = lambda app, path: ask(app, down, api, "GET", path, only=fields)
+    fields = ("id", "path", "monitored", "originalLanguage", "name", "movieFile", "quality", "resolution", "mediaInfo", "audioLanguages")
+    def library(app, path):
+        room = tuple(ask(app, down, may_upgrade))
+        return (x for x in (ask(app, down, api, "GET", path, only=fields) if room else ()) if x["path"].startswith(room))
     for m in library("radarr", "/api/v3/movie"):
         f, lang = m.get("movieFile"), original_language(m)
         if f and m.get("monitored") and ("radarr", m["id"]) not in busy and poor(f, lang):
@@ -612,18 +636,6 @@ def next_upgrade(downloads, down):
             found.append(("sonarr:%s:%s" % (s["id"], n), not wrong, "up-series", s["id"], [n]))
     due = [x for x in found if time.time() - st["checked"].get(x[0], 0) > RECHECK_DAYS * 86400]
     return min(due, key=lambda x: (x[1], st["checked"].get(x[0], 0)), default=None)
-
-
-def upgrade_allowed(app, label, path):
-    """Asked before the search, so a full disk costs neither a search nor the title's RECHECK_DAYS."""
-    stop = None
-    if not api(app, "GET", "/api/v3/config/mediamanagement").get("recycleBin"):
-        stop = "no upgrade: set a recycle bin in %s first" % app
-    elif not any(path.startswith(d["path"]) and d["freeSpace"] >= MIN_FREE_GB * GB for d in api(app, "GET", "/api/v3/rootfolder")):
-        stop = "no upgrade: low disk space"
-    if stop:
-        remember({"app": app, "item": label, "reason": "upgrade", "result": stop})
-    return not stop
 
 
 def swap(app, label, item, releases, files, mode):
@@ -642,7 +654,7 @@ def checked(key):
 def upgrade_movie(movie_id, mode=None):
     m = api("radarr", "GET", "/api/v3/movie/%s" % movie_id)
     label = "%s (%s)" % (m.get("title"), m.get("year"))
-    if not m.get("movieFile") or not upgrade_allowed("radarr", label, m["path"]):
+    if not m.get("movieFile") or not m["path"].startswith(may_upgrade("radarr")):  # before the search: a full disk must not cost one
         return
     checked("radarr:%s" % movie_id)
     if not swap("radarr", label, m, search("radarr", movieId=movie_id), [m["movieFile"]], mode):
@@ -655,7 +667,7 @@ def upgrade_season(series_id, season, mode=None):
     files = {f["id"]: f for f in api("sonarr", "GET", "/api/v3/episodefile", {"seriesId": series_id})
              if f["seasonNumber"] == season}
     bad = {i for i, f in files.items() if poor(f, lang)}
-    if not bad or not upgrade_allowed("sonarr", label, s["path"]):
+    if not bad or not s["path"].startswith(may_upgrade("sonarr")):
         return
     checked("sonarr:%s:%s" % (series_id, season))
     rel = search("sonarr", seriesId=series_id, seasonNumber=season)
@@ -710,7 +722,8 @@ def tick():
     if resting:
         return remember({"item": WAIT_FOR, "result": "hourly limit reached, background searches wait"})
     missing = queue_missing(downloads, down)
-    if UPGRADE_HOURS and time.time() - last_upgrade > UPGRADE_HOURS * 3600:
+    # an app that could not take a better copy is asked again every round, so setting its recycle bin helps right away
+    if UPGRADE_HOURS and (time.time() - last_upgrade > UPGRADE_HOURS * 3600 or [a for a in list(cannot) if any(ask(a, down, may_upgrade))]):
         last_upgrade = time.time()
         item = next_upgrade(downloads, down)
         if item:
@@ -884,17 +897,28 @@ def check(app, link):
         raise Trouble("Nothing answers at this address." + (" For SeedPicker, localhost is itself, so use the address of your server." if here else ""))
 
 
-def keep_before(app, link, section, was, ours):
-    """What a server had, kept once. ours: it already has what SeedPicker wants, so it may be the same server at a new address."""
-    kept, key = load(BEFORE_FILE, {}), "%s/%s %%s" % (app, section)
-    if key % link["url"] not in kept:
-        keep(BEFORE_FILE, {key % link["url"]: kept.get(key % links[app]["url"], was) if ours else was})
+def keep_before(app, link, section, was, want=None):
+    """What a server had, kept once. The same server at a new address (it has the same key, or without one already what SeedPicker wants) takes everything along."""
+    kept, new, old = load(BEFORE_FILE, {}), " " + link["url"], " " + links[app]["url"]
+    same = link["key"] == links[app]["key"] if link["key"] else was == want
+    along = {k[:-len(old)] + new: v for k, v in kept.items() if same and k.startswith(app + "/") and k.endswith(old)}
+    keep(BEFORE_FILE, {"%s/%s%s" % (app, section, new): was, **along, **kept})
 
 
 def seerr_searches(kind, server, yes, link=None):
     """Whether Seerr has this Radarr or Sonarr search for a request by itself."""
     api("seerr", "PUT", "/api/v1/settings/%s/%s" % (kind, server["id"]), link=link,
         body={**{k: v for k, v in server.items() if k != "id" and v is not None}, "preventSearch": not yes})
+
+
+def quiet_seerr(seerr):
+    """Seerr leaves the searching to SeedPicker, but only in the servers it is connected to (they have the same key): a second one for 4K is not its job."""
+    for kind in () if DRY_RUN else connected():
+        for x in api("seerr", "GET", "/api/v1/settings/" + kind, link=seerr):
+            if x["apiKey"] == links[kind]["key"] and not x.get("preventSearch"):
+                off = "seerr/%s %s" % (kind, seerr["url"])
+                keep(BEFORE_FILE, {off: sorted({*load(BEFORE_FILE, {}).get(off, []), x["id"]})})
+                seerr_searches(kind, x, False, seerr)
 
 
 def prepare(app, link, me, replace):
@@ -912,13 +936,9 @@ def prepare(app, link, me, replace):
             api(app, "POST", HOOK + "/test", body=hook, timeout=30, link=link)
         except OSError:
             raise Trouble("Seerr cannot reach SeedPicker at %s. Open this page with your server's address and connect again." % address(me))
-        keep_before(app, link, "webhook", now, there.endswith("/seerr"))
+        keep_before(app, link, "webhook", now)
         api(app, "POST", HOOK, body=hook, link=link)
-        for kind in () if DRY_RUN else ("radarr", "sonarr"):  # else they search on their own the moment a request comes in
-            searching = [x for x in api(app, "GET", "/api/v1/settings/" + kind, link=link) if not x.get("preventSearch")]
-            keep_before(app, link, kind, [x["id"] for x in searching], not searching)
-            for x in searching:
-                seerr_searches(kind, x, False, link)
+        quiet_seerr(link)
     elif DRY_RUN:
         return
     elif app == "qbit":
@@ -926,15 +946,17 @@ def prepare(app, link, me, replace):
         # dead downloads fill the slots while healthy ones wait, and a finished one that waits in line is not shared
         want = {"max_active_downloads": max(24, now["max_active_downloads"]) if now["max_active_downloads"] > 0 else -1, "max_active_uploads": -1, "max_active_torrents": -1}
         was = {k: now[k] for k in want}
-        keep_before(app, link, "preferences", was, was == want)
+        keep_before(app, link, "preferences", was, want)
         tell_qbit(link, want)
+        if SHARE_DAYS:  # chosen earlier, and this may be another qBittorrent
+            share(SHARE_DAYS, link)
     else:
         for section, want in WANT.items():
             path = "/api/v3/config/" + section
             now = api(app, "GET", path, link=link)
             want = {k: v for k, v in want.items() if k in now}
             was = {k: now[k] for k in want}
-            keep_before(app, link, section, was, was == want)
+            keep_before(app, link, section, was)
             if was != want:
                 api(app, "PUT", "%s/%s" % (path, now["id"]), body={**now, **want}, link=link)
 
@@ -975,6 +997,11 @@ def connect(app, url, key, me, replace=False):
         raise Trouble("%s answers, but did not accept the settings SeedPicker needs. Try again." % NAMES[app])
     links[app] = link
     keep(LINKS_FILE, {app: link})
+    if app in connected() and links["seerr"]["url"]:
+        try:
+            quiet_seerr(links["seerr"])
+        except (OSError, *ODD) as exc:  # it is connected all the same. Seerr's page entry shows what is wrong there
+            log.warning("Seerr still has %s search by itself: %s", NAMES[app], exc)
     if app != "seerr":
         put(HAND, "moved", app if app != "qbit" and url != old["url"] else None)
 
@@ -1013,8 +1040,10 @@ def connect_rest(host, me, seerr):
 def moved(app):
     """Another Radarr or Sonarr has other numbers for the same titles: what was kept or queued for the old one is worthless."""
     if app:
-        while not jobs.empty():
-            jobs.get()
+        theirs = ("movie", "up-movie") if app == "radarr" else ("series", "up-series")
+        for j in [jobs.get() for _ in range(jobs.qsize())]:
+            if j[2] not in theirs and not (j[2] == "swap" and j[3][0] == app):  # what the other app or a request waits for stays
+                jobs.put(j)
         names.clear()
         with past:
             save(EVENTS_FILE, {k: v for k, v in load(EVENTS_FILE, {}).items() if k != app})
@@ -1106,9 +1135,10 @@ def now_page():
         looking.append({"app": app, "id": int(ident), "season": season, "next": next_search(s), "tries": s["n"],
                         "title": s["title"][:-4] if season is not None and season < 100 else s["title"]})
     looking.sort(key=lambda x: x["next"])
+    stops = {**cannot} if UPGRADE_HOURS else {}
     return {"time": t, "decided": log_[-1]["at"] if log_ else "", "next_round": next_round, "working": working, "down": down, "offline": offline, "resting": resting,
             "connected": [a for a in NAMES if links[a]["url"]], "dry_run": DRY_RUN, "round_minutes": TICK_MINUTES, "downloads": rows, "looking": looking[:300], "later": len(looking[300:]),
-            "unsearched": max(0, missing - len(st["searched"])), "low_disk": next((True for r in log_[-60:] if "low disk" in r["result"]), False),
+            "unsearched": max(0, missing - len(st["searched"])), "low_disk": any("low disk" in x for x in stops.values()), "no_bin": [a for a, x in stops.items() if "recycle bin" in x],
             "settings": {**{k: globals()[k] for k in SETTINGS}, "SPOKEN": [*SPOKEN]}, "choices": {**SETTINGS, "SPOKEN": [*LANGS]}}
 
 
@@ -1187,12 +1217,15 @@ def change(new):
     globals().update({k: {n: LANGS[n] for n in v} if k == "SPOKEN" else v for k, v in new.items()})
 
 
-def share(days):
+def share(days, link):
     """How long qBittorrent shares a finished download. It only stops it (0): deleting is left to the app that imported it."""
     # shortcut: written when the setting is changed, a limit changed in qBittorrent itself does not show on the page
-    prefs = {"max_seeding_time_enabled": days > 0, "max_seeding_time": days * 1440 if days else -1, "max_ratio_act": 0}
+    want = {"max_seeding_time_enabled": days > 0, "max_seeding_time": days * 1440 if days else -1, "max_ratio_act": 0}
     if not DRY_RUN:
-        tell_qbit(links["qbit"], prefs)
+        now = json.loads(raw("qbit", "GET", "/api/v2/app/preferences", timeout=15, link=link))
+        was = {k: now[k] for k in want}
+        keep_before("qbit", link, "sharing", was, want)
+        tell_qbit(link, want)
 
 
 def tell_qbit(link, prefs):
@@ -1206,7 +1239,7 @@ def act(b):
         was = PAUSED
         keep(SETTINGS_FILE, {})  # a full disk has to say no before anything is changed
         if b["set"].get("SHARE_DAYS") in SETTINGS["SHARE_DAYS"]:
-            share(b["set"]["SHARE_DAYS"])  # first: when qBittorrent does not answer, the setting stays as it was
+            share(b["set"]["SHARE_DAYS"], links["qbit"])  # first: when qBittorrent does not answer, the setting stays as it was
         change(b["set"])
         keep(SETTINGS_FILE, b["set"])
         if was and not PAUSED:
@@ -1237,7 +1270,8 @@ def at_home(host):
         host = urllib.parse.urlsplit("//" + host).hostname or ""
         return not ipaddress.ip_address(host).is_global
     except ValueError:
-        return bool(host) and ("." not in host or host.endswith((".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain")) or host == PAGE_HOST)
+        # one word with a letter in it (134744072 is an address on the internet too, and so is 0x8080808), or a name that only exists at home
+        return host == PAGE_HOST != "" or bool(re.fullmatch(r"(?!0x)(?=[\w-]*[a-z])[\w-]+|[\w.-]+\.(local|lan|home|home\.arpa|internal|localdomain)", host, re.A))
 
 
 FILES = {"/": ("text/html; charset=utf-8", "no-cache"),          # the icon in every size a browser, phone or an apps list asks for

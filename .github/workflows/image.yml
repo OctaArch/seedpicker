@@ -2,6 +2,8 @@ name: image
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: "23 4 * * 1"  # every week, so security fixes in Python and Alpine reach the image. shortcut: GitHub stops this after 60 days without a commit, push something then
 permissions:
   contents: read
   packages: write
@@ -11,10 +13,19 @@ jobs:
     steps:
       # exact versions, so nobody can swap what runs here
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false  # nothing below needs git
       - run: python3 -B test_picker.py
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build and publish
+      - name: Start it the way the README says, before anybody else gets it
+        run: |
+          docker buildx build --provenance=false --load -t ghcr.io/octaarch/seedpicker:latest .
+          docker compose up -d --pull never
+          curl -s --retry 15 --retry-delay 1 --retry-all-errors --fail http://localhost:30360/now
+          docker exec seedpicker python arr_settings.py --undo
+          docker stats --no-stream seedpicker
+      - name: Publish
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # provenance would attach everything GitHub knows about the push to the public image, private details too
@@ -22,10 +33,7 @@ jobs:
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx build --provenance=false --push --platform linux/amd64,linux/arm64 -t ghcr.io/octaarch/seedpicker:latest .
       - name: Nothing about the push may be attached to the image
-        run: test "$(docker buildx imagetools inspect --raw ghcr.io/octaarch/seedpicker:latest | tee /dev/stderr | grep -c attestation)" = 0
-      - name: Start it the way the README says
         run: |
-          docker compose up -d
-          curl -s --retry 15 --retry-delay 1 --retry-all-errors --fail http://localhost:30360/now
-          docker exec seedpicker python arr_settings.py --undo
-          docker stats --no-stream seedpicker
+          docker buildx imagetools inspect --raw ghcr.io/octaarch/seedpicker:latest > made.json
+          cat made.json
+          ! grep -q attestation made.json
