@@ -19,11 +19,14 @@ Every TICK_MINUTES it also, on its own:
 With SHARE_DAYS set, qBittorrent stops a finished download after that many days of sharing. Radarr and Sonarr
 then delete it, only when they have imported it ("Remove Completed" in their download client), so the library keeps its copy.
 
-It also serves a page (page.html) that shows the downloads and changes the settings.
+It also serves a page (page.html) that shows the downloads and changes the settings, to whoever knows its password.
 
 Stdlib only. Config via environment variables; what is changed on the page is kept in settings.json, or connections.json
 for the addresses and API keys, and wins.
 """
+import base64
+import hashlib
+import hmac
 import http.client
 import ipaddress
 import itertools
@@ -85,6 +88,7 @@ HISTORY_FILE = os.path.join(DATA, "history.json")
 EVENTS_FILE = os.path.join(DATA, "events.json")
 SETTINGS_FILE = os.path.join(DATA, "settings.json")
 LINKS_FILE = os.path.join(DATA, "connections.json")
+LOGIN_FILE = os.path.join(DATA, "login.json")
 BEFORE_FILE = os.path.join(DATA, "arr-settings-before.json")  # what Radarr, Sonarr and qBittorrent had before SeedPicker changed it
 HERE = os.path.dirname(os.path.abspath(__file__))
 GB = 1e9
@@ -1310,6 +1314,8 @@ def act(b):
             put(TICK, "tick")
     elif what == "check":
         put(TICK, "tick")
+    elif what == "signout":
+        sign_out()
     elif what == "swap" and app in ("radarr", "sonarr") and isinstance(b.get("download"), str):
         put(HAND, "swap", (app, b["download"]))
     elif what == "search" and app in ("radarr", "sonarr") and isinstance(b.get("id"), int):
@@ -1338,6 +1344,75 @@ def at_home(host):
         return host == PAGE_HOST != "" or bool(re.fullmatch(r"(?!0x)(?=[\w-]*[a-z])[\w-]+|[\w.-]+\.(local|lan|home|home\.arpa|internal|localdomain)", host, re.A))
 
 
+# ---------------------------------------------------------------- the login
+login = {}  # empty: nobody chose a password yet
+guard = threading.Lock()  # one password at a time: each takes 16 MB and a tenth of a second
+wrong: list = []  # when the last wrong passwords came. Not by whom: behind Docker everybody can have the same address
+
+
+def read_login():
+    try:
+        with open(LOGIN_FILE) as f:
+            d = json.load(f)
+            return {"salt": d["salt"], "hash": d["hash"], "sessions": dict(d["sessions"])}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, LookupError, TypeError) as exc:  # this must never let a stranger choose a new password
+        log.error("nobody can sign in, %s cannot be read: %s. Delete it and restart SeedPicker to choose a new password.", LOGIN_FILE, exc)
+        return {"salt": "", "hash": "", "sessions": {}}
+
+
+def scramble(password, salt):
+    return hashlib.scrypt(unicodedata.normalize("NFKC", password).encode(), salt=bytes.fromhex(salt), n=2 ** 14, r=8, p=5).hex()
+
+
+def seal(key):  # the file only holds this, so it lets nobody in
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def sign_in(password, new=None):
+    """A key for the browser that sent the right password. Whether a first one may be chosen is decided here, never by what a browser says."""
+    global login
+    with guard:
+        now = time.time()
+        wrong[:] = [t for t in wrong if t > now - 60]
+        if len(wrong) >= 5:  # shortcut: this also holds up the owner while somebody at home keeps guessing, count per address if that ever happens
+            raise Trouble("Too many wrong passwords. Wait a minute, then try again.")
+        if not login:
+            new = password
+        elif not hmac.compare_digest(scramble(password, login["salt"]), login["hash"]):
+            wrong.append(now)
+            log.warning("somebody tried a wrong password")
+            raise Trouble("That is not the password.")
+        there = login
+        if new is not None:
+            if len(new) < 8:
+                raise Trouble("Use at least 8 characters.")
+            salt = secrets.token_hex(16)
+            there = {"salt": salt, "hash": scramble(new, salt), "sessions": {}}  # signs everybody else out
+        key = secrets.token_urlsafe(32)
+        alive = sorted((x for x in there["sessions"].items() if x[1] > now), key=lambda x: x[1])[-19:]
+        there = {**there, "sessions": {**dict(alive), seal(key): now + SIGNED_IN}}
+        try:
+            save(LOGIN_FILE, there)
+        except OSError as exc:
+            log.warning("%s not saved: %s", LOGIN_FILE, exc)
+            if new is not None:
+                raise Trouble("SeedPicker cannot save anything right now. The disk it is on may be full.")
+        login = there
+        return key
+
+
+def sign_out():
+    """On every device. At once, also when it cannot be saved."""
+    global login
+    with guard:
+        login = {**login, "sessions": {}}
+        save(LOGIN_FILE, login)
+
+
+SIGNED_IN = 30 * 86400
+OPEN = ("/status", "/imports")  # for a monitor, which only learns whether all is well. Everything that is not in here or in FILES needs the password
 FILES = {"/": ("text/html; charset=utf-8", "no-cache"),          # the icon in every size a browser, phone or an apps list asks for
          "/favicon.ico": ("image/x-icon", "max-age=86400"),
          "/apple-touch-icon.png": ("image/png", "max-age=86400"), "/icon-192.png": ("image/png", "max-age=86400"),
@@ -1347,7 +1422,7 @@ FILES = {"/": ("text/html; charset=utf-8", "no-cache"),          # the icon in e
 class Handler(BaseHTTPRequestHandler):
     timeout = 30  # seconds of silence, else a visitor that says nothing keeps a thread forever
 
-    def _send(self, code, obj, kind="application/json", cache="no-store"):
+    def _send(self, code, obj, kind="application/json", cache="no-store", key=""):
         body = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", kind)
@@ -1357,14 +1432,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if self.path.split("?")[0] not in FILES:  # other websites get no posters. A dashboard at home may show the icon
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        own = re.findall(rb"<script>(.*?)</script>", body, re.S) if kind.startswith("text/html") else []  # the page's own scripts, and no other ever runs
+        own = " ".join("'sha256-%s'" % base64.b64encode(hashlib.sha256(x).digest()).decode() for x in own) or "'none'"
         self.send_header("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; "
-                         "style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+                         "style-src 'unsafe-inline'; script-src %s; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" % own)
+        if key:  # no script can read it, no other website can use it
+            self.send_header("Set-Cookie", "seedpicker=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Strict%s" % (
+                key, SIGNED_IN, "; Secure" if (self.headers.get("Origin") or "").startswith("https:") else ""))
         self.end_headers()
         self.wfile.write(body)
 
     def stranger(self):
-        """There is no login. So nobody from the internet gets in, and no website open in the same browser."""
+        """Not even the login is for somebody from the internet, or for a website open in the same browser."""
         return ipaddress.ip_address(self.client_address[0]).is_global or not at_home(self.headers.get("Host", ""))
+
+    def inside(self):
+        """Whether this browser is signed in. It sends the cookies of every app on the same server."""
+        keys = re.findall(r"(?:^|;)\s*seedpicker=([\w-]+)", self.headers.get("Cookie") or "")
+        return any(login.get("sessions", {}).get(seal(k), 0) > time.time() for k in keys)
 
     def page(self):
         """The page and what it reads. False when the path is something else."""
@@ -1381,14 +1466,18 @@ class Handler(BaseHTTPRequestHandler):
                 body = earlier_page()
             self._send(200, body)
         elif poster:
-            self._send(200, raw(poster[1], "GET", "/api/v3/mediacover/%s/poster-250.jpg" % poster[2], timeout=20), "image/jpeg", "max-age=86400")
+            self._send(200, raw(poster[1], "GET", "/api/v3/mediacover/%s/poster-250.jpg" % poster[2], timeout=20), "image/jpeg", "private, max-age=86400")
         else:
             return False
         return True
 
     def do_GET(self):
-        if self.path.split("?")[0] not in FILES and self.stranger():  # the page itself is the same for everybody, and says why it stays empty
-            return self._send(403, {"error": "only at home"})
+        path = self.path.split("?")[0]
+        if path not in FILES:  # the page itself is the same for everybody, and says why it stays empty
+            if self.stranger():
+                return self._send(403, {"error": "only at home"})
+            if path not in OPEN and not self.inside():
+                return self._send(401, {"error": "sign in first", "new": not login})
         try:
             if self.page():
                 return
@@ -1396,28 +1485,36 @@ class Handler(BaseHTTPRequestHandler):
             return  # the browser left before the answer
         except OSError as exc:  # a missing poster, or Radarr/Sonarr is down
             return self._send(404, {"error": str(exc)})
-        if self.path.startswith("/status"):
+        if path == "/status":
             # it is the only thing that grabs (the *arrs' own RSS is off), so a monitor must see it stop
             return self._send(200 if time.time() - last_round < 7200 else 503, {"mode": AVG_MODE, "top_n": TOP_N, "dry_run": DRY_RUN,
-                                    "queued": jobs.qsize(), "retrying": len(load_state()["searched"]), "recent": recent[-30:]})
-        if self.path.startswith("/imports"):  # its own page, so a monitor can tell this from SeedPicker being down
-            return self._send(503 if blocked else 200, {"blocked": blocked})
+                                    "queued": jobs.qsize(), "retrying": len(load_state()["searched"]), "recent": recent[-30:]} if self.inside() else {})
+        if path == "/imports":  # its own page, so a monitor can tell this from SeedPicker being down
+            return self._send(503 if blocked else 200, {"blocked": blocked} if self.inside() else {})
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        click = self.path == "/do"  # no login on the home network, but other websites must not be able to click
-        if click and (self.headers.get("X-SeedPicker") != "page" or self.stranger()):
-            return self._send(403, {"error": "only from the SeedPicker page"})
-        if not click and (not TOKEN or self.headers.get("Authorization", "") != TOKEN):  # none set: nobody was let in yet
+        click = self.path == "/do"
+        if click or self.path == "/login":
+            if self.headers.get("X-SeedPicker") != "page" or self.stranger():  # a website open in the same browser must not be able to click
+                return self._send(403, {"error": "only from the SeedPicker page"})
+            if click and not self.inside():
+                return self._send(401, {"error": "sign in first"})
+        elif not TOKEN or not hmac.compare_digest(self.headers.get("Authorization", "").encode(), TOKEN.encode()):  # none set: nobody was let in yet
             return self._send(401, {"error": "bad token"})
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(max(0, min(length, 1000000))) or b"{}")
+            payload = json.loads(self.rfile.read(max(0, min(length, 10000 if self.path == "/login" else 1000000))) or b"{}")
+            if self.path == "/login":
+                try:
+                    return self._send(200, {"ok": True}, key=sign_in(payload["password"], payload.get("new")))
+                except Trouble as exc:
+                    return self._send(200, {"ok": False, "why": str(exc)})
             if click:
                 return self._send(200, {"ok": True, **(act(payload) or {})})
             if self.path.startswith("/seerr"):
                 return self._send(200, {"result": handle_seerr(payload)})
-        except (ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OSError) as exc:
             return self._send(400, {"error": "bad request: %s" % exc})
         if self.path.startswith("/sweep"):
             put(TICK, "tick")
@@ -1428,7 +1525,16 @@ class Handler(BaseHTTPRequestHandler):
         log.debug(fmt_, *args)
 
 
+class Server(ThreadingHTTPServer):
+    def process_request(self, request, address):
+        if threading.active_count() > 100:  # shortcut: somebody at home who opens this many can block the page, but not the picking
+            return self.shutdown_request(request)
+        super().process_request(request, address)
+
+
 def main():
+    global login
+    threading.stack_size(16 << 20)  # in the image a thread gets 1 MB, and a message of nothing but brackets would crash everything. Only what is used takes memory
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))  # as the only program in a container it would not hear "stop" otherwise
     recent[:] = load(HISTORY_FILE, [])
@@ -1439,6 +1545,7 @@ def main():
         sys.exit("SeedPicker may not write in %s. Give that folder to user %s, or start SeedPicker as the user that owns it." % (DATA, os.getuid()))
     except OSError as exc:
         log.error("SeedPicker cannot save anything: %s", exc)
+    login = read_login()
     for k, v in load(SETTINGS_FILE, {}).items():
         try:
             change({k: v})
@@ -1447,7 +1554,7 @@ def main():
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=ticker, daemon=True).start()
     log.info("SeedPicker on :%s mode=%s top_n=%s dry_run=%s", PORT, AVG_MODE, TOP_N, DRY_RUN)
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever(poll_interval=None)  # None: sleep until somebody knocks, not wake up twice a second
+    Server(("0.0.0.0", PORT), Handler).serve_forever(poll_interval=None)  # None: sleep until somebody knocks, not wake up twice a second
 
 
 if __name__ == "__main__":

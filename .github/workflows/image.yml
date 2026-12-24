@@ -22,7 +22,12 @@ jobs:
         run: |
           docker buildx build --provenance=false --load -t ghcr.io/octaarch/seedpicker:latest .
           docker compose up -d --pull never
-          curl -s --retry 15 --retry-delay 1 --retry-all-errors --fail http://localhost:30360/now
+          curl -s --retry 15 --retry-delay 1 --retry-all-errors --fail http://localhost:30360/status
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:30360/now)" = 401
+          curl -s --fail -c signed-in -H 'X-SeedPicker: page' -d '{"password": "only for this test"}' http://localhost:30360/login
+          curl -s --fail -b signed-in http://localhost:30360/now
+          head -c 9999 /dev/zero | tr '\0' '[' | curl -s -H 'X-SeedPicker: page' --data-binary @- http://localhost:30360/login  # once crashed it
+          curl -s --fail http://localhost:30360/status
           docker exec seedpicker python arr_settings.py --undo
           docker stats --no-stream seedpicker
       - name: Publish

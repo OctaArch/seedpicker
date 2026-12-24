@@ -151,7 +151,10 @@ select:hover { background-color: var(--fill-on); }
 .fields input[aria-invalid] { box-shadow: inset 0 0 0 2px var(--warn); }
 .fields p { margin-top: 6px; }
 .fields ~ p { margin-top: 18px; }
-#wire-says:empty { display: none; }
+form [role="alert"]:empty { display: none; }
+.door { max-width: 400px; }
+.door .fields { margin-top: 0; }
+.shut nav, .shut .actions { display: none; }
 .langs { display: flex; flex-wrap: wrap; gap: 8px; }
 .langs label { position: relative; padding: 9px 15px; border-radius: 99px; font-size: 15px; line-height: 1.35; font-weight: 500; background: var(--fill); cursor: pointer; transition: background-color .2s, color .2s; }
 .langs label:hover { background: var(--fill-on); }
@@ -287,6 +290,7 @@ const h = (tag, props, ...kids) => {
 const icon = d => { const t = document.createElement("template"); t.innerHTML = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`; return t.content.firstChild; };
 
 let now = null, earlier = null, lost = false, away = false, tab = "now", only = "all", shown = 60, allLooking = false, allLangs = false, sure = null, opened = null;
+let door = "";  // "new": nobody chose a password yet, "in": this browser is not signed in
 const open = new Set(), asked = new Map();  // opened copies, and when a button was pressed
 const pressed = key => Date.now() - asked.get(key) < 3e5;  // after five minutes it did not work, so it can be pressed again
 
@@ -340,9 +344,10 @@ function describe(d) {  // -> [short words, 0 a time / 1 a state / 2 worth a loo
 }
 
 // ------------------------------------------------------------ talking to SeedPicker
-async function post(body) {
+async function post(body, path = "/do") {
   try {
-    const r = await fetch("/do", { method: "POST", headers: { "Content-Type": "application/json", "X-SeedPicker": "page" }, body: JSON.stringify(body) });
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-SeedPicker": "page" }, body: JSON.stringify(body) });
+    if (r.status === 401) { refresh(); return null; }  // signed out in the meantime
     if (!r.ok) throw r.status;
     clearTimeout(timer); timer = setTimeout(refresh, 2500);
     return await r.json();
@@ -356,18 +361,22 @@ function say(text) {  // a popover, so it also shows above an opened title
   el.animate([calm.matches ? { opacity: 0 } : { opacity: 0, translate: "-50% 16px" }, {}], { duration: 350, easing: EASE });
   clearTimeout(quiet); quiet = setTimeout(() => el.animate([{}, { opacity: 0 }], 200).onfinish = () => el.hidePopover(), 3000);
 }
-const read = async path => { const r = await fetch(path); if (!r.ok) throw r.status; return r.json(); };
+const read = async path => { const r = await fetch(path); if (r.status === 401) door = (await r.json()).new ? "new" : "in"; if (!r.ok) throw r.status; return r.json(); };
 let before = "", known = "", timer;
 async function refresh() {
   try {
-    now = await read("/now"); lost = away = false;
+    now = await read("/now"); lost = away = false; door = "";
     if (tab === "settings" && !links) look();
-  } catch (e) { lost = true; away = e === 403; if (!now) $("view").replaceChildren(); }  // no empty boxes for something that may not come
-  const is = lost ? known : now.decided + now.down + now.downloads.map(d => d.download).sort();  // the past only changes when this does
+  } catch (e) {
+    lost = e !== 401; away = e === 403;
+    if (!lost) { now = earlier = links = null; known = ""; if (opened) hide(); drawDoor(); }  // nothing stays on the screen
+    else if (!now) $("view").replaceChildren();  // no empty boxes for something that may not come
+  }
+  const is = !now || lost ? known : now.decided + now.down + now.downloads.map(d => d.download).sort();  // the past only changes when this does
   if (is !== known) read("/earlier").then(e => { earlier = e; known = is; update(); }, () => {});
   update();
   clearTimeout(timer);
-  if (!document.hidden) timer = setTimeout(refresh, lost || now.working ? 1e4 : 6e4);  // Radarr and Sonarr look at qBittorrent once a minute, so asking more often shows nothing new
+  if (!document.hidden) timer = setTimeout(refresh, lost || now?.working ? 1e4 : 6e4);  // Radarr and Sonarr look at qBittorrent once a minute, so asking more often shows nothing new
 }
 function update() {
   const is = JSON.stringify([{ ...now, time: 0 }, !!earlier, earlier?.downloads[0], lost, new Date().getMinutes()]);
@@ -409,7 +418,7 @@ const fill = (el, pct) => { el.style.translate = `${Math.min(100, pct) - 100}% 0
 // ------------------------------------------------------------ the sentence on top
 const library = () => now.connected.some(a => a === "radarr" || a === "sonarr");
 function head() {
-  document.body.dataset.tab = tab;
+  document.body.dataset.tab = door ? "now" : tab; document.body.classList.toggle("shut", !!door);
   document.querySelectorAll("nav a").forEach(a => a.hash === "#" + tab ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
   const [text, small, kind, button] = sentence(), was = $("strip").dataset.is, is = JSON.stringify([text, [small].flat().map(x => x?.textContent || x), kind, !!button]);
   if (was !== is) {
@@ -422,9 +431,10 @@ function head() {
   $("check").disabled = now.working; $("check").setAttribute("aria-busy", now.working); $("check").textContent = now.working ? "Checking" : "Check now";
 }
 function sentence() {
-  if (away) return ["SeedPicker only answers at home", "It has no login, so it shows nothing to the internet or at an address it does not know. Open it with your server's home IP address"
+  if (away) return ["SeedPicker only answers at home", "It shows nothing to the internet or at an address it does not know. Open it with your server's home IP address"
     + (/[a-z]$/i.test(location.hostname) ? `, or start SeedPicker with PAGE_HOST set to ${location.hostname}.` : "."), "note"];
   if (lost) return ["SeedPicker is not answering", "This page keeps trying. If it stays like this, check that the app is running.", "off"];
+  if (door) return door === "new" ? ["Choose a password", "Only somebody who knows it can see your downloads and change anything here."] : ["Sign in", "With the password you chose for SeedPicker."];
   if (!now) return ["Reading your downloads"];
   const s = now.settings, d = now.downloads, blocked = d.filter(x => x.state === "blocked" || x.state === "failed"), stuck = d.filter(x => isStuck(x) && !x.only).length;
   const swapped = (earlier?.downloads || []).filter(x => x.result === "stalled" && Date.now() - Date.parse(x.end) < 864e5).length;
@@ -442,6 +452,38 @@ function sentence() {
   return [`${n(d.length, "download")} on the way`, [next && `Next up is ${noYear(next.title)}, ${describe(next)[0].toLowerCase()}. `,
     rest, stuck ? `${stuck} ${stuck === 1 ? "is stuck and gets swapped on its own" : "are stuck and get swapped on their own"}.`
     : swapped && [`${n(swapped, "download")} got stuck in the last day and ${swapped > 1 ? "were" : "was"} swapped. `, h("a", { href: "#earlier", onclick: () => { only = "problems"; } }, "See what happened")]].flat().filter(Boolean)];
+}
+
+// ------------------------------------------------------------ the password
+function secret(asks, words, done, ...more) {
+  const says = h("p", { role: "alert" }), send = h("button", null, words);
+  const boxes = asks.map(([name, , kind]) => h("input", { type: "password", name, "data-f": name, autocomplete: kind, autocapitalize: "off", spellcheck: "false" }));
+  return h("form", { novalidate: true, onsubmit: async e => {
+    e.preventDefault();
+    if (send.disabled) return;
+    says.replaceChildren(); send.disabled = true; boxes.forEach(b => b.removeAttribute("aria-invalid"));
+    const a = await post(Object.fromEntries(boxes.map(b => [b.name, b.value])), "/login");
+    send.disabled = false;
+    if (a?.ok) return done();
+    if (!a) return;
+    const box = /8 characters/.test(a.why) ? boxes.at(-1) : boxes[0];  // the last one is the new password
+    says.replaceChildren(h("mark", null, a.why)); box.setAttribute("aria-invalid", "true"); box.select();
+  } }, h("input", { hidden: true, autocomplete: "username", value: "seedpicker" }),  // so a password manager knows what to call it
+    h(".fields", null, asks.map(([, label], i) => h("label", null, label, boxes[i]))), says,
+    h(".act", null, send, h("button.quiet", { type: "button", onclick: e => {
+      const hide = boxes[0].type === "text";
+      for (const b of boxes) b.type = hide ? "password" : "text";
+      e.target.textContent = hide ? "Show it" : "Hide it";
+    } }, "Show it"), ...more));
+}
+function drawDoor() {
+  if ($("view").firstChild?.dataset.door === door) return;  // somebody may be typing
+  const fresh = door === "new";
+  const form = secret([["password", fresh ? "Password, at least 8 characters" : "Password", fresh ? "new-password" : "current-password"]], fresh ? "Save it" : "Sign in", () => { $("view").replaceChildren(); refresh(); });
+  form.classList.add("door"); form.dataset.door = door;
+  if (!fresh) form.append(h("p.empty.after", null, "Forgot it? Delete login.json in SeedPicker's data folder and restart SeedPicker, then you can choose a new one. Your settings stay."));
+  $("view").replaceChildren(form);
+  form.querySelector("[name]").focus();
 }
 
 // ------------------------------------------------------------ now
@@ -622,10 +664,8 @@ function drawWires(focus) {
 function wireRow(app) {
   const [name, does] = WIRES[app], l = links?.[app];
   const state = !l ? "Checking it now." : l.why ? [h("mark", null, "Not working."), " " + l.why] : l.url ? `Connected at ${l.url.replace("http://", "")}.` : l.arrives ? "Not connected here, but its requests do arrive." : l.found ? `Found at ${l.found.replace("http://", "")}, ready to connect.` : "Not connected.";
-  const el = setting(name, [does + " ", state].flat(), h("button.quiet", { disabled: !l, "data-f": "wire-" + app, "aria-label": `${l?.url ? "Change" : "Connect"} ${name}`,
+  return wired(name, [does + " ", state].flat(), h("button.quiet", { disabled: !l, "data-f": "wire-" + app, "aria-label": `${l?.url ? "Change" : "Connect"} ${name}`,
     onclick: () => smooth("wire", () => { wire = app; drawWires(l.found ? "key" : "url"); }) }, l?.url ? "Change" : "Connect"));
-  el.classList.add("wire");
-  return el;
 }
 function wireForm(app) {
   const [name, does, port, where, page, also] = WIRES[app], l = links[app];
@@ -651,6 +691,7 @@ function wireForm(app) {
 const light = () => document.documentElement.classList.contains("light");
 const setting = (title, help, ...control) => h("div.set", null, h("div", null, h("h4", null, title), h("p", null, help)), h("div", null, ...control));
 const tall = (...a) => { const el = setting(...a); el.classList.add("tall"); return el; };
+const wired = (...a) => { const el = setting(...a); el.classList.add("wire"); return el; };
 const toggle = (label, f, on, yes, no, change) => h("label.switch", null, h("span.yes", null, yes), h("span.no", null, no), h("input", { type: "checkbox", role: "switch", "aria-label": label, "data-f": f, checked: on, onchange: e => change(e.target.checked) }));
 function drawSettings() {
   const s = now.settings, fast = s.AVG_MODE === "seeders";
@@ -679,7 +720,19 @@ function drawSettings() {
       setting("When should a finished download be deleted?", "Until then, other people can copy it from you. The copy in your library always stays. Torrents you added to qBittorrent yourself stop being shared then too, but are not deleted.", choice("SHARE_DAYS", "When should a finished download be deleted?", x => x ? `After sharing it for ${n(x, "day")}` : "Never, keep sharing it"))),
     group("This page",
       setting("Keep this page dark?", "This is remembered for the browser you are using now.",
-        toggle("Keep this page dark?", "look", !light(), "Yes", "No", on => { smooth("look", () => document.documentElement.classList.toggle("light", !on)); localStorage.look = on ? "dark" : "light"; }))));
+        toggle("Keep this page dark?", "look", !light(), "Yes", "No", on => { smooth("look", () => document.documentElement.classList.toggle("light", !on)); localStorage.look = on ? "dark" : "light"; })),
+      wordRow(),
+      wired("Sign out", "On every device, so everybody needs the password again.", h("button.quiet", { "data-f": "signout", onclick: () => post({ do: "signout" }).then(refresh) }, "Sign out"))));
+}
+function wordRow() {
+  const row = wired("Password", "Each device asks for it once a month. A new one signs out all the others.", h("button.quiet", { "data-f": "word", onclick: () => {
+    const back = () => { form.replaceWith(wordRow()); document.querySelector('[data-f="word"]').focus(); };
+    const form = secret([["password", "Your password now", "current-password"], ["new", "New password, at least 8 characters", "new-password"]], "Save it", () => { back(); say("Password changed"); },
+      h("button.quiet", { type: "button", onclick: back }, "Cancel"));
+    form.classList.add("set", "tall"); form.setAttribute("aria-label", "Change the password");
+    row.replaceWith(form); form.querySelector("[name]").focus();
+  } }, "Change"));
+  return row;
 }
 
 // ------------------------------------------------------------ drawing

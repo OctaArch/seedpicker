@@ -1,0 +1,2 @@
+# the page only runs its own scripts, compared byte by byte: line ends from Windows would stop it
+* text=auto eol=lf

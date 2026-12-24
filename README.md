@@ -1,7 +1,7 @@
 <p align="center"><img src="icon-192.png" width="110" alt=""></p>
 <h1 align="center">SeedPicker</h1>
 <p align="center"><b>Radarr and Sonarr find your films and shows.<br>SeedPicker makes sure they actually arrive.</b></p>
-<p align="center">One command, one button, done. About 25 MB of memory.</p>
+<p align="center">One command, one password, one button. About 25 MB of memory.</p>
 <p align="center"><a href="https://buymeacoffee.com/octaarch"><img src="pictures/coffee.png" width="360" alt="Buy me a coffee"></a></p>
 
 You know how it goes. You ask for a film and get a 60 GB file. Or the download sits at 0% for three days because nobody shares it anymore, and you only find out on movie night.
@@ -20,11 +20,11 @@ You need Docker, Radarr or Sonarr, and qBittorrent. Seerr is optional, but it ma
 docker run -d --name seedpicker --restart unless-stopped -p 0.0.0.0:30360:8080 -v seedpicker:/data --add-host host.docker.internal:host-gateway ghcr.io/octaarch/seedpicker
 ```
 
-**2. Open `http://your-server:30360` and press "Connect my apps".** It finds them by itself.
+**2. Open `http://your-server:30360`, choose a password and press "Connect my apps".** It finds them by itself.
 
 **3. If it asks for a key, paste it.** There's a link next to the field that opens the page where the key is. With Seerr you paste one key and you're finished, because Seerr already knows the keys of Radarr and Sonarr.
 
-![Setting it up: press one button, paste one key, and all four apps are connected.](pictures/setup.gif)
+![Setting it up: choose a password, press one button, paste one key, and all four apps are connected.](pictures/setup.gif)
 
 That's all. Nothing to configure, no files to edit.
 
@@ -95,12 +95,26 @@ You would rather have the quickest download, whatever its size? That's one click
 - **It takes over the choosing.** Once connected, Radarr and Sonarr stop picking copies on their own. You can undo that at any time, see [Remove it](#remove-it).
 - **Only for torrents,** with qBittorrent. If you also use Usenet: nothing new comes from it while SeedPicker is connected, because Radarr and Sonarr no longer pick by themselves. What is already downloading there is left alone.
 - **qBittorrent gets more room.** It may run at least 24 downloads at once and share as many as it has. Your speed limits stay as they are.
-- **Keep it at home.** The page has no login, so anyone in your home network can press its buttons. It turns away visitors from the internet, but still don't open its port to them.
+- **Choose the password right after you start it.** Until then, whoever opens the page first can choose it.
+- **Forgot the password?** Run `docker exec seedpicker rm /data/login.json && docker restart seedpicker`, open the page and choose a new one. Your settings stay.
+- **Keep it at home.** It turns away visitors from the internet, and nobody gets in without the password. Still don't open its port to the internet.
 - **On a rented server,** write `127.0.0.1` instead of `0.0.0.0` in step 1. Docker opens a port past most firewalls, and this keeps it shut. Then reach the page through an SSH tunnel. With a VPN, write the server's VPN address there instead.
 - **An app wasn't found?** Open Settings, press **Connect** next to it and type the address you normally open it with, like `http://192.168.1.10:7878`. Don't use `localhost`: inside Docker, that means SeedPicker itself.
 - **qBittorrent asks for a login?** From version 5.2 you can give SeedPicker its API key. With an older version, let your home network in without a login. Both are in qBittorrent's options, under WebUI.
-- **You open the page with your own name for it,** like `seedpicker.example.com`? Add `-e PAGE_HOST=seedpicker.example.com` to the command, or the page stays empty there. If that name also works outside your home, put a login in front of it.
+- **You open the page with your own name for it,** like `seedpicker.example.com`? Add `-e PAGE_HOST=seedpicker.example.com` to the command, or the page stays empty there. If that name also works outside your home, use `https` and put a second login in front of it.
 - **Only download what you're allowed to.** That part is up to you.
+
+## Your keys are safe
+
+SeedPicker needs the keys of your apps, so it treats them like keys:
+
+- **They never come back out.** You can type a key in, but no page, answer or log ever shows it again, not even to you.
+- **They only go to the app they belong to.** A saved key is never sent to a new address.
+- **Everything is behind the password.** There are only two exceptions, for monitoring: `/status` and `/imports` tell whether all is well (200) or not (503), and nothing else. Seerr has a key of its own that can only start a search.
+- **Your password isn't saved,** only a scrambled form that can't be turned back. After five wrong tries, everybody has to wait a minute.
+- **It checks itself.** Every new version has to pass tests that try to get in without the password, before anybody can download it.
+
+The keys are in a plain file in SeedPicker's own folder, because it needs them to work. Whoever can read your server's disk can read them, just like in Radarr and Sonarr.
 
 ## Update it
 

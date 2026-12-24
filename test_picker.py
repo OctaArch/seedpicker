@@ -412,8 +412,9 @@ assert hook("MEDIA_AVAILABLE", dict(media_type="movie", tmdbId="7"))[1] == [] an
 class Page(p.Handler):
     client_address, headers = ("192.168.1.9", 1), {"Host": "192.168.1.5:30360"}
     def __init__(self): self.path = "/status"
-    def _send(self, code, obj, *kind): self.code, self.obj = code, obj
-page = Page(); p.last_round = time.time(); page.do_GET(); assert page.code == 200
+    def _send(self, code, obj, *kind, key=""): self.code, self.obj, self.kind, self.key = code, obj, kind, key
+ME_IN = {"Cookie": "seedpicker=" + p.sign_in("just a test")}
+page = Page(); page.headers = {**page.headers, **ME_IN}; p.last_round = time.time(); page.do_GET(); assert page.code == 200
 st = p.load_state(); st["searched"] = {"radarr:1": {}, "radarr:2": {}}; p.save_state(st); page.do_GET(); assert page.obj["retrying"] == 2, "a number, not thousands of titles"
 p.last_round -= 7201; page.do_GET(); assert page.code == 503
 
@@ -524,23 +525,61 @@ try: p.load_state(); assert os.getuid() == 0, "a file it may not read is not an 
 except PermissionError: pass
 os.chmod(p.STATE_FILE, 0o600)
 
-# --- the page: clicks
-def click(body, host="192.168.1.5:30360", mark="page"):
-    page.path, raw = "/do", p.json.dumps(body).encode()
-    page.headers = {"Content-Length": str(len(raw)), "Host": host, "X-SeedPicker": mark}
+# --- the login. Whatever is not on the short list is shut, and only the server decides when a first password may be chosen
+import hashlib, io as p_io
+def send(path, body, host="192.168.1.5:30360", mark="page", **more):
+    page.path, raw = path, p.json.dumps(body).encode()
+    page.headers = {"Content-Length": str(len(raw)), "Host": host, "X-SeedPicker": mark, **more}
     page.rfile = p_io.BytesIO(raw); page.do_POST(); return page.code
-import io as p_io
+def visit(path, who="192.168.1.9", host="192.168.1.5", me=ME_IN): page.path, page.client_address, page.headers = path, (who, 1), {"Host": host, **me}; page.do_GET(); return page.code
+def enter(password, **new): send("/login", {"password": password, **new}); return page.obj.get("why") or {"Cookie": "a=b c; seedpicker=%s; d=" % page.key}
+def shut(new, me={}):
+    for path in ("/now", "/earlier", "/poster/radarr/1", "/now?x=/status", "/status/../now", "/statuses", "/login", "/login.json", "/nothing"):
+        assert visit(path, me=me) == 401 and page.obj == {"error": "sign in first", "new": new}, path
+    for body in ({"do": "check"}, {"do": "settings", "set": {"PAUSED": True}, "setup_mode": True}, {"do": "connections"}, {"do": "signout"}, {"do": "connect", "app": "radarr", "url": "http://a", "key": "b"}):
+        assert send("/do", body, **me) == 401 and list(page.obj) == ["error"], body
+    assert [(visit(x, me=me), page.obj) for x in ("/status", "/imports")] == [(200, {}), (503, {})] and visit("/", me=me) == 200 and p.jobs.empty() and not p.PAUSED, "a monitor only learns whether all is well"
+    return True
+empty = {**{(a, "/api/v3/queue"): {"records": []} for a in ("radarr", "sonarr")}, **{(a, "/api/v3/history" + x): y for a in ("radarr", "sonarr") for x, y in (("", {"records": []}), ("/since", []))}}
+reset(); data.update(empty); p.last_round = time.time(); p.blocked, was_login, p.login, real_save = ["t1"], p.login, {}, p.save
+assert p.scramble("x", "") == hashlib.scrypt(b"x", salt=b"", n=16384, r=8, p=5).hex(), "slow and big on purpose"
+slow, p.scramble = p.scramble, lambda word, salt: hashlib.sha256((word + salt).encode()).hexdigest()  # only here
+def nowhere(*a): raise OSError("disk full")
+assert shut(True) and "8 characters" in enter("1234567") and not p.login
+p.save = nowhere; assert "may be full" in enter("first password") and not p.login and shut(True), "not kept, so not chosen"; p.save = real_save
+assert send("/login", {"password": "first password"}, mark=None) == send("/login", {"password": "first password"}, host="evil.example.com") == 403 and send("/login", {}) == send("/login", {"password": 7}) == send("/login", [1]) == 400 and not p.login
+deep = p.json.loads; p.json.loads = lambda t: deep("[" * 200000); assert send("/login", {}) == 400; p.json.loads = deep  # a message of nothing but brackets
+phone = enter("first password"); text = open(p.LOGIN_FILE).read()
+assert "first password" not in text and len(page.key) == 43 and page.key not in text and os.stat(p.LOGIN_FILE).st_mode & 0o777 == 0o600, "who reads the file is still not in"
+assert shut(False) and shut(False, {"Cookie": "seedpicker="}) and shut(False, {"Cookie": "seedpicker=" + "A" * 43, "X-Forwarded-For": "127.0.0.1"}) and visit("/now", me=phone) == 200
+assert visit("/status", me=phone) == 200 and "recent" in page.obj and visit("/imports", me=phone) == 503 and page.obj == {"blocked": ["t1"]}
+assert "not the password" in enter("a stranger's", new="a stranger's", setup_mode=True) and open(p.LOGIN_FILE).read() == text, "nobody chooses a second first password"
+assert [("not" in enter("guess"), "minute" in enter("guess")) for _ in range(4)][-1] == (False, True) and "minute" in enter("first password") and visit("/now", me=phone) == 200, "five tries, whoever is in stays in"
+p.wrong[:] = [t - 61 for t in p.wrong]; p.save = nowhere; tv = enter("first password"); assert visit("/now", me=tv) == 200, "a full disk is a reason to look at the page"; p.save = real_save
+assert "8 characters" in enter("first password", new="1234567") and visit("/now", me=tv) == 200
+new = enter("first password", new="second password"); assert shut(False, tv) and shut(False, phone) and visit("/now", me=new) == 200 and "not" in enter("first password"), "a new password signs the others out"
+p.login = p.read_login(); assert visit("/now", me=new) == 200, "a restart does not"
+p.login["sessions"] = {k: 1 for k in p.login["sessions"]}; assert shut(False, new), "after a month"
+all_ = [enter("second password") for _ in range(25)]; assert len(p.load(p.LOGIN_FILE, {})["sessions"]) == 20 and visit("/now", me=all_[-1]) == 200 != visit("/now", me=all_[0])
+assert send("/do", {"do": "signout"}, **all_[-1]) == 200 and shut(False, all_[-1]); p.login = p.read_login(); assert shut(False, all_[-2]), "on every device, for good"
+for bad in ("", "{broken", "[]", '{"salt": "", "sessions": {}}', '{"salt": "", "hash": "", "sessions": 7}'):
+    open(p.LOGIN_FILE, "w").write(bad); p.login = p.read_login(); p.wrong.clear(); assert shut(False) and "not" in enter("a stranger's") and "not" in enter("", new="a stranger's"), "a damaged file lets nobody in: " + bad
+os.remove(p.LOGIN_FILE); assert p.read_login() == {}, "how the owner starts over"
+p.blocked, p.login, p.scramble = [], was_login, slow; p.wrong.clear()
+
+# --- the page: clicks
+def click(body, **more): return send("/do", body, **more, **ME_IN)
 reset()
 assert click({"do": "check"}, mark=None) == click({"do": "check"}, host="evil.example.com") == 403 and p.jobs.empty(), "another website"
 assert p.at_home("localhost:1") and p.at_home("[::1]:1") and p.at_home("nas.local") and p.at_home("nas.home") and p.at_home("100.100.1.1") and not p.at_home("8.8.8.8:1") and not p.at_home("") and not p.at_home("a.b.com")
 t0 = time.time(); assert not p.at_home("a" * 60000 + "!") and time.time() - t0 < .5, "a very long name costs nothing"
 assert not any(map(p.at_home, ("134744072", "0x8080808", "8.8.2056", "a.com\\.local", "a.com%2f.lan", "a.com/.lan"))) and all(map(p.at_home, ("my-nas", "nas_2:80", "x.home.arpa", "[fd00::1]:80")))
-data.update({(a, "/api/v3/queue"): {"records": []} for a in ("radarr", "sonarr")}); data.update({(a, "/api/v3/history" + x): y for a in ("radarr", "sonarr") for x, y in (("", {"records": []}), ("/since", []))})
-def visit(path, who="192.168.1.9", host="192.168.1.5"): page.path, page.client_address, page.headers = path, (who, 1), {"Host": host}; page.do_GET(); return page.code
+data.update(empty)
 real_raw, p.raw = p.raw, lambda *a, **kw: b"jpg"  # a poster
 for path in ("/now", "/earlier", "/status", "/imports", "/poster/radarr/1", "/now?x", "/nothing"):
     assert visit(path) != 403 == visit(path, host="a.b.com") == visit(path, host="8.8.8.8") == visit(path, "8.8.8.8") == visit(path, host="") and page.obj == {"error": "only at home"}, path
     p.PAGE_HOST = "a.b.com"; assert visit(path, host="a.b.com") != 403 == visit(path, "8.8.8.8", "a.b.com"); p.PAGE_HOST = ""
+assert visit("/poster/radarr/1") == 200 and page.kind[1].startswith("private"), "no proxy keeps it for the next visitor"
 p.raw = real_raw; assert visit("/", "8.8.8.8", "a.b.com") == 200, "the page itself says why it is empty"
 assert click({"do": "check"}) == 403 and p.jobs.empty(), "a button pressed from the internet"; page.client_address = ("192.168.1.9", 1)
 for bad in ({"do": "x"}, {"do": "settings", "set": {"STUCK_HOURS": 0}}, {"do": "settings", "set": {"TOKEN": "x"}}, {"do": "settings", "set": {"SPOKEN": []}},
@@ -584,10 +623,9 @@ for k, x in was.items(): setattr(p, k, x)
 
 # --- connections: tested and set up first, kept after, and a key never comes back out
 reset(); p.api = real_api
-from http.server import ThreadingHTTPServer
 fakes = {n: fake_apps.App(n) for n in fake_apps.START}
 R, S, seerr, Q = fakes["radarr"], fakes["sonarr"], fakes["seerr"], fakes["qbit"]
-me = ThreadingHTTPServer(("127.0.0.1", 0), p.Handler); p.threading.Thread(target=me.serve_forever, daemon=True).start()
+me = p.Server(("127.0.0.1", 0), p.Handler); p.threading.Thread(target=me.serve_forever, daemon=True).start()
 ME, KEY = "http://127.0.0.1:%s" % me.server_port, fake_apps.KEY
 def connect(app, url, key=KEY, me=ME, **more):
     assert click({"do": "connect", "app": app, "url": url, "key": key, "me": me, **more}) == 200
@@ -597,10 +635,17 @@ def kept(): return p.load(p.LINKS_FILE, {})
 was_links, p.links = p.links, {a: {"url": "", "key": ""} for a in p.NAMES}
 page.path = "/now"; page.do_GET(); assert page.code == 200 and page.obj["connected"] == [] == page.obj["down"], "a first start shows a page, not an error"
 p.tick(); assert p.jobs.empty()
-shut = lambda path: p.urllib.request.urlopen(ME + path).headers["Cross-Origin-Resource-Policy"]
-assert shut("/now") == "same-origin" and shut("/icon-192.png") is None, "other websites get no posters, a dashboard gets the icon"
+def headers(path, body=None, **more): return p.urllib.request.urlopen(p.urllib.request.Request(ME + path, body, {**ME_IN, "X-SeedPicker": "page", **more})).headers
+assert headers("/now")["Cross-Origin-Resource-Policy"] == "same-origin" and headers("/icon-192.png")["Cross-Origin-Resource-Policy"] is None, "other websites get no posters, a dashboard gets the icon"
+rules = headers("/")["Content-Security-Policy"]; assert rules.count("'sha256-") == 2 and "script-src 'sha256-" in rules and "script-src 'none'" in headers("/now")["Content-Security-Policy"], "no script but the page's own ever runs"
+for origin, end in (("http://a", "SameSite=Strict"), ("https://a", "SameSite=Strict; Secure")):
+    made = headers("/login", b'{"password": "just a test"}', Origin=origin)["Set-Cookie"]; assert made.startswith("seedpicker=") and made.endswith("; Path=/; Max-Age=2592000; HttpOnly; " + end), made
 # it finds them itself, by what they show and not only by their port, and looks nowhere but at home
 import socket
+# a flood of connections that say nothing: no more than 100 at once, and it answers again as soon as they are gone
+many = [socket.create_connection(("127.0.0.1", me.server_port)) for _ in range(140)]; [s.send(b"G") for s in many]; time.sleep(.3); assert p.threading.active_count() <= 101
+for s in many: s.close()
+time.sleep(.3); assert headers("/status")["Content-Length"]
 def told(host=""): assert click({"do": "connections", "host": host}) == 200 and KEY not in p.json.dumps(page.obj); return page.obj["connections"]
 def found(host="127.0.0.1"): return [c["found"] for c in told(host).values()]
 names_asked = []
