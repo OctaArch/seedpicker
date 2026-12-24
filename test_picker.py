@@ -208,7 +208,7 @@ class Resp:
     def __init__(self, d): self.d = d
     def __enter__(self): return self
     def __exit__(self, *a): pass
-    def read(self): return p.json.dumps(self.d).encode()
+    def read(self, most=None): return p.json.dumps(self.d).encode()
 open_url = p.urllib.request.urlopen
 for d, want in ((dict(connection_status="connected", dht_nodes=358, dl_info_speed=0), True), (dict(connection_status="firewalled", dht_nodes=0, dl_info_speed=9), True),
                 (dict(connection_status="connected", dht_nodes=0, dl_info_speed=0), False), (dict(connection_status="disconnected", dht_nodes=5, dl_info_speed=0), False),
@@ -554,11 +554,14 @@ phone = enter("first password"); text = open(p.LOGIN_FILE).read()
 assert "first password" not in text and len(page.key) == 43 and page.key not in text and os.stat(p.LOGIN_FILE).st_mode & 0o777 == 0o600, "who reads the file is still not in"
 assert shut(False) and shut(False, {"Cookie": "seedpicker="}) and shut(False, {"Cookie": "seedpicker=" + "A" * 43, "X-Forwarded-For": "127.0.0.1"}) and visit("/now", me=phone) == 200
 assert visit("/status", me=phone) == 200 and "recent" in page.obj and visit("/imports", me=phone) == 503 and page.obj == {"blocked": ["t1"]}
+said = []; ear = type("Ear", (p.logging.Handler,), {"emit": lambda self, r: said.append(r.getMessage())})(); p.log.addHandler(ear); p.log.setLevel("INFO")
 assert "not the password" in enter("a stranger's", new="a stranger's", setup_mode=True) and open(p.LOGIN_FILE).read() == text, "nobody chooses a second first password"
 assert [("not" in enter("guess"), "minute" in enter("guess")) for _ in range(4)][-1] == (False, True) and "minute" in enter("first password") and visit("/now", me=phone) == 200, "five tries, whoever is in stays in"
+assert said == ["wrong password from 192.168.1.9"] * 5, "the log says where a guess came from, and a flood of guesses fills no log"
 p.wrong[:] = [t - 61 for t in p.wrong]; p.save = nowhere; tv = enter("first password"); assert visit("/now", me=tv) == 200, "a full disk is a reason to look at the page"; p.save = real_save
 assert "8 characters" in enter("first password", new="1234567") and visit("/now", me=tv) == 200
 new = enter("first password", new="second password"); assert shut(False, tv) and shut(False, phone) and visit("/now", me=new) == 200 and "not" in enter("first password"), "a new password signs the others out"
+assert {"signed in from 192.168.1.9", "new password chosen from 192.168.1.9"} <= set(said), "and who came in"; p.log.removeHandler(ear); p.log.setLevel(0)
 p.login = p.read_login(); assert visit("/now", me=new) == 200, "a restart does not"
 p.login["sessions"] = {k: 1 for k in p.login["sessions"]}; assert shut(False, new), "after a month"
 all_ = [enter("second password") for _ in range(25)]; assert len(p.load(p.LOGIN_FILE, {})["sessions"]) == 20 and visit("/now", me=all_[-1]) == 200 != visit("/now", me=all_[0])
@@ -619,6 +622,8 @@ assert share(0) == 200 and sent[-1][1]["max_seeding_time_enabled"] is False
 def down(*a, **kw): raise OSError("refused")
 p.urllib.request.urlopen = down
 assert share(7) == 400 and p.SHARE_DAYS == 0, "qBittorrent is down: the page must not say it is set"
+p.urllib.request.urlopen = lambda r, timeout: p_io.BytesIO(bytes(3 << 20))
+assert len(p.raw("radarr", "GET", "/", link={"url": "http://tried", "key": ""})) == 1 << 20 < len(p.raw("radarr", "GET", "/")), "an address that is only tried may answer without end, a connected app may send a whole library"
 p.urllib.request.urlopen = real
 for k, x in was.items(): setattr(p, k, x)
 
@@ -662,6 +667,7 @@ real_lookup, socket.getaddrinfo, usual = socket.getaddrinfo, lookup, p.USUAL
 p.USUAL = {a: (*u[:2], 9, fakes[a].server_port) for a, u in usual.items()}
 assert found() == [fakes[a].url for a in p.NAMES] and not {x[2] for f in fakes.values() for x in f.seen} - {None}
 R.seen.clear(); assert found("evil.example.com") == [""] * 4 and not R.seen and "evil.example.com" not in names_asked
+assert found("127.0.0.1:%s/login?" % R.server_port) == [""] * 4 and not R.seen, "a name or a number and nothing after it, or the search could be sent to any door at home"
 p.USUAL = {a: (*u[:2], me.server_port, S.server_port) for a, u in usual.items()}; assert found() == ["", S.url, "", ""], "SeedPicker itself or another app is not taken for it"
 p.USUAL = usual
 assert connect("radarr", S.url) == "That is Sonarr, not Radarr."
@@ -782,8 +788,10 @@ for reply, why in ((b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{", "halfway"
     def answer(s=s, reply=reply):
         c = s.accept()[0]; c.recv(9999); c.sendall(reply); c.close()
     p.threading.Thread(target=answer).start()
-    try: real_api("radarr", "GET", "/x", link={"url": "http://127.0.0.1:%d" % s.getsockname()[1], "key": ""}); assert False
+    p.links["radarr"], was = {"url": "http://127.0.0.1:%d" % s.getsockname()[1], "key": ""}, p.links["radarr"]  # connected: only then is the whole answer read
+    try: real_api("radarr", "GET", "/x"); assert False
     except OSError as exc: assert why in str(exc), exc
+    p.links["radarr"] = was
 page.path, page.headers = "/seerr", {"Content-Length": "3", "Authorization": p.TOKEN}
 page.rfile = p_io.BytesIO(b"[1]"); page.do_POST(); assert page.code == 400
 

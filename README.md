@@ -111,7 +111,7 @@ SeedPicker needs the keys of your apps, so it treats them like keys:
 - **They never come back out.** You can type a key in, but no page, answer or log ever shows it again, not even to you.
 - **They only go to the app they belong to.** A saved key is never sent to a new address.
 - **Everything is behind the password.** There are only two exceptions, for monitoring: `/status` and `/imports` tell whether all is well (200) or not (503), and nothing else. Seerr has a key of its own that can only start a search.
-- **Your password isn't saved,** only a scrambled form that can't be turned back. After five wrong tries, everybody has to wait a minute.
+- **Your password isn't saved,** only a scrambled form that can't be turned back. After five wrong tries, everybody has to wait a minute, and the log says from which address they came.
 - **It checks itself.** Every new version has to pass tests that try to get in without the password, before anybody can download it.
 
 The keys are in a plain file in SeedPicker's own folder, because it needs them to work. Whoever can read your server's disk can read them, just like in Radarr and Sonarr.

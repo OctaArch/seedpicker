@@ -132,6 +132,7 @@ class Odd(OSError):
 
 
 def raw(app, method, path, params=None, body=None, timeout=60, link=None):
+    most = (1 << 20) if link else None  # an address that is only tried may answer without end. A connected app may send a list as long as the library
     link = link or links[app]
     if not link["url"]:
         raise OSError("%s is not connected" % NAMES[app])
@@ -147,7 +148,7 @@ def raw(app, method, path, params=None, body=None, timeout=60, link=None):
         req.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
+            return resp.read(most)
     except (http.client.HTTPException, ConnectionError) as exc:
         raise Odd("%s stopped halfway: %r" % (NAMES[app], exc))
 
@@ -572,7 +573,7 @@ def replace(unwanted, why, prio):
                 api(app, "DELETE", "/api/v3/queue/%s" % q["id"],
                     {"removeFromClient": "true", "blocklist": "true", "skipRedownload": "true"})
         except OSError as exc:  # the others still get their turn, this one is tried again next round
-            log.warning("could not remove %s: %s", q.get("title"), exc)
+            log.warning("could not remove %r: %s", q.get("title"), exc)  # %r: a name with a line break in it must not start a line of its own in the log
             continue
         remember({"app": app, "item": q.get("title"), "result": why, "download": q.get("downloadId")})
         if app == "radarr":
@@ -917,7 +918,7 @@ USUAL = {"radarr": ("/login", b"radarr</title>", 7878, 30025), "sonarr": ("/logi
 
 def find(app, host):
     """Where an app answers that is not connected yet: on the server the page was opened with, or next to SeedPicker in Docker."""
-    host = host if at_home(host) else ""
+    host = host if at_home(host) and re.fullmatch(r"[\w.-]+|\[[\w:.]+\]", host, re.A) else ""  # a name or a number and nothing after it: it becomes part of an address
     path, sign, *ports = USUAL[app]
     spots = ["http://%s:%s" % (h, port) for h in (host, "host.docker.internal", NAMES[app].lower()) if h for port in ports]
     def there(url):
@@ -1371,7 +1372,7 @@ def seal(key):  # the file only holds this, so it lets nobody in
     return hashlib.sha256(key.encode()).hexdigest()
 
 
-def sign_in(password, new=None):
+def sign_in(password, new=None, who="?"):
     """A key for the browser that sent the right password. Whether a first one may be chosen is decided here, never by what a browser says."""
     global login
     with guard:
@@ -1383,7 +1384,7 @@ def sign_in(password, new=None):
             new = password
         elif not hmac.compare_digest(scramble(password, login["salt"]), login["hash"]):
             wrong.append(now)
-            log.warning("somebody tried a wrong password")
+            log.warning("wrong password from %s", who)  # behind Docker that can be its own address. Five lines a minute at most
             raise Trouble("That is not the password.")
         there = login
         if new is not None:
@@ -1401,6 +1402,7 @@ def sign_in(password, new=None):
             if new is not None:
                 raise Trouble("SeedPicker cannot save anything right now. The disk it is on may be full.")
         login = there
+        log.info("%s from %s", "signed in" if new is None else "new password chosen", who)
         return key
 
 
@@ -1508,7 +1510,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(max(0, min(length, 10000 if self.path == "/login" else 1000000))) or b"{}")
             if self.path == "/login":
                 try:
-                    return self._send(200, {"ok": True}, key=sign_in(payload["password"], payload.get("new")))
+                    return self._send(200, {"ok": True}, key=sign_in(payload["password"], payload.get("new"), self.client_address[0]))
                 except Trouble as exc:
                     return self._send(200, {"ok": False, "why": str(exc)})
             if click:
