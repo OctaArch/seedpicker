@@ -1,0 +1,10 @@
+services:
+  seedpicker:
+    image: ghcr.io/octaarch/seedpicker
+    container_name: seedpicker
+    ports: ["30360:8080"]
+    volumes: ["seedpicker:/data"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    restart: unless-stopped
+volumes:
+  seedpicker:

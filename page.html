@@ -1,0 +1,707 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SeedPicker</title>
+<!-- ?2: browsers keep a picture for a day, count up when it changes -->
+<link rel="icon" href="/favicon.ico?2" sizes="48x48">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?2">
+<link rel="manifest" href="/site.webmanifest?2">
+<script>if (localStorage.look === "light") document.documentElement.classList.add("light");</script>
+<style>
+:root {
+  color-scheme: dark;  /* the default. Below: light-dark(light, dark). The posters bring the colour, the page has none */
+  --bg: light-dark(#f7f7f8, #0c0c0d); --panel: light-dark(#fff, #18181a); --fill: light-dark(#e9e9ec, #27272a); --fill-on: light-dark(#dcdce0, #343438);
+  --text: light-dark(#151517, #f5f5f5); --soft: light-dark(#5a5a61, #a0a0a6); --edge: light-dark(#85858c, #74747b); --hair: light-dark(#e6e6e9, #29292c);
+  --glass: light-dark(rgb(0 0 0 / .07), rgb(255 255 255 / .13)); --warn: light-dark(#8f5200, #ffb454);
+  --ease: cubic-bezier(.16, 1, .3, 1); --side: 40px;
+}
+.light { color-scheme: light; }
+* { box-sizing: border-box; margin: 0; }
+html { accent-color: var(--text); scrollbar-color: var(--edge) transparent; scrollbar-gutter: stable; background: var(--bg); }
+html:has(dialog[open]) { overflow: hidden; }
+body { font: 400 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-variant-numeric: tabular-nums; color: var(--text); background: var(--bg); caret-color: var(--text); -webkit-font-smoothing: antialiased; }
+::selection { background: var(--text); color: var(--bg); }
+:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
+[hidden] { display: none !important; }
+h1, h2, h3 { text-wrap: balance; }
+a { color: inherit; text-underline-offset: 3px; text-decoration-color: var(--edge); }
+a:hover { text-decoration-color: currentColor; }
+
+/* header: the glass is there because the posters scroll under it */
+header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px; padding: 14px max(var(--side), (100% - 1240px) / 2); }
+header::before { content: ""; position: absolute; inset: 0; z-index: -1; background: color-mix(in srgb, var(--bg) 78%, transparent); backdrop-filter: blur(20px) saturate(1.4); }
+h1 { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 600; letter-spacing: -.01em; }
+h1 img { border-radius: 7px; }
+nav { display: flex; gap: 4px; margin: 0 auto 0 20px; }
+nav a { position: relative; padding: 9px 15px; font-size: 15px; font-weight: 500; color: var(--soft); text-decoration: none; border-radius: 99px; transition: color .2s; }
+nav a:hover, nav a[aria-current] { color: var(--text); }
+nav a[aria-current]::before, .filter label:has(:checked)::before { content: ""; position: absolute; inset: 0; border-radius: 99px; background: var(--glass); }
+
+button { font-family: inherit; font-size: 15px; line-height: 1.2; font-weight: 600; min-height: 40px; padding: 9px 17px; border: 0; border-radius: 99px; white-space: nowrap; background: var(--text); color: var(--bg); cursor: pointer; transition: background-color .2s, opacity .2s, scale .2s var(--ease); }
+button:hover { background: color-mix(in srgb, var(--text) 84%, var(--bg)); }
+button:active { scale: .97; }
+button.quiet { background: var(--fill); color: var(--text); }
+button.quiet:hover { background: var(--fill-on); }
+button:disabled { background: var(--fill); color: var(--soft); cursor: default; scale: none; }
+.actions { display: flex; gap: 8px; }
+#check[aria-busy="true"]::before { content: ""; display: inline-block; width: 12px; height: 12px; margin: 0 8px -1px 0; border: 2px solid var(--edge); border-top-color: var(--text); border-radius: 50%; animation: turn .8s linear infinite; }
+@keyframes turn { to { rotate: 360deg; } }
+
+/* the one sentence */
+main { max-width: calc(1240px + 2 * var(--side)); margin: 0 auto; padding: 0 var(--side) 96px; }
+#strip { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px 32px; padding: 52px 0 40px; font-size: 44px; line-height: 1.1; font-weight: 650; letter-spacing: -.028em; text-wrap: balance; }
+#strip small { display: block; max-width: 72ch; margin-top: 12px; font-size: 18px; line-height: 1.45; font-weight: 400; letter-spacing: 0; color: var(--soft); text-wrap: pretty; }
+#strip b { font: inherit; }
+#strip.note b::before, #strip.off b::before { content: ""; display: inline-block; width: .3em; height: .3em; margin-right: .32em; border-radius: 50%; background: var(--warn); vertical-align: .16em; }
+#strip.off b::before { background: var(--edge); }
+#strip button { flex: none; }
+body:not([data-tab="now"]) #strip { padding: 28px 0 0; font-size: 20px; letter-spacing: -.01em; }
+body:not([data-tab="now"]) #strip small { margin-top: 4px; font-size: 16px; }
+body:not([data-tab="now"]) #strip:not(.note, .off) { display: none; }
+
+/* posters */
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 36px 22px; }
+.art { display: block; position: relative; overflow: hidden; aspect-ratio: 2 / 3; border-radius: 12px; background: var(--fill); }
+.art img { display: block; width: 100%; height: 100%; object-fit: cover; transition: scale .5s var(--ease); }
+.art .none { display: grid; place-content: center; height: 100%; padding: 12px; color: var(--soft); text-align: center; overflow-wrap: anywhere; }
+.tile { display: block; width: 100%; min-height: 0; padding: 0; border-radius: 12px; font-size: 15px; line-height: 1.35; font-weight: 400; text-align: left; white-space: normal; background: none; color: inherit; align-self: start; }
+.tile:hover { background: none; }
+.tile:hover img { scale: 1.045; }
+.tile:active { scale: .985; }
+.tile > span { display: block; }
+.tile .name { margin-top: 10px; font-weight: 600; text-wrap: pretty; overflow-wrap: anywhere; }
+.tile .ready { margin-top: 1px; font-size: 14px; color: var(--soft); }
+.tile.warn .ready { color: var(--warn); font-weight: 500; }
+.count { position: absolute; top: 8px; right: 8px; min-width: 26px; padding: 3px 8px; border-radius: 99px; font-size: 13px; font-weight: 600; text-align: center; color: #fff; background: rgb(12 12 13 / .82); }
+.stuck .art img { opacity: .5; }
+.bar { display: block; height: 4px; margin-top: 12px; overflow: hidden; border-radius: 2px; background: var(--fill); }
+.bar i { display: block; height: 100%; border-radius: 2px; background: var(--text); translate: -100% 0; transition: translate 1s var(--ease); }
+.stuck .bar i { background: var(--warn); }
+.new { animation: arrive .5s var(--ease) backwards; animation-delay: calc(var(--i, 0) * 25ms); }
+@keyframes arrive { from { opacity: 0; translate: 0 14px; } }
+.ghost { pointer-events: none; animation: wait 1.4s ease-in-out infinite alternate; }
+@keyframes wait { to { opacity: .45; } }
+
+/* the rest of the page */
+section { margin-top: 72px; }
+h2 { font-size: 24px; line-height: 1.2; font-weight: 650; letter-spacing: -.018em; }
+.top { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+.top a { font-size: 15px; color: var(--soft); }
+.top a:hover { color: var(--text); }
+.shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); grid-template-rows: auto; grid-auto-rows: 0; gap: 0 18px; overflow: hidden; font-size: 14px; line-height: 1.35; }
+.shelf .art { border-radius: 10px; }
+.shelf h3 { margin-top: 9px; font-size: 14px; font-weight: 550; overflow-wrap: anywhere; }
+.shelf p { color: var(--soft); }
+.lines { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 4px 44px; }
+.line { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 0 16px; align-items: center; padding: 10px 0; }
+.line .art { border-radius: 7px; }
+.line h3 { font-size: 16px; line-height: 1.3; font-weight: 600; overflow-wrap: anywhere; }
+.line p { margin-top: 2px; font-size: 15px; line-height: 1.4; color: var(--soft); text-wrap: pretty; }
+.line time { font-size: 15px; color: var(--soft); }
+.line button { min-height: 40px; font-size: 14px; }
+mark { background: none; color: var(--warn); font-weight: 500; }
+.after { margin-top: 20px; }
+.empty { max-width: 60ch; color: var(--soft); }
+
+/* Earlier and Settings: a name on the left, its things on the right */
+.page { padding-top: 52px; }
+.page > .top { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 16px 32px; align-items: center; margin-bottom: 0; }
+.page > .top h2 { font-size: 44px; line-height: 1.1; letter-spacing: -.028em; }
+.part { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 0 32px; margin-top: 48px; }
+.part > h3 { position: sticky; top: 84px; align-self: start; padding-top: 10px; font-size: 18px; line-height: 1.35; font-weight: 600; letter-spacing: -.01em; }
+.filter { display: flex; justify-self: end; padding: 3px; border-radius: 99px; background: var(--fill); }
+.filter label { position: relative; padding: 8px 16px; font-size: 15px; font-weight: 500; color: var(--soft); border-radius: 99px; cursor: pointer; transition: color .2s; }
+.filter label:hover, .filter label:has(:checked) { color: var(--text); }
+.filter input, .langs input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.filter label:has(:focus-visible), .pick label:has(:focus-visible), .langs label:has(:focus-visible) { outline: 2px solid var(--text); outline-offset: 2px; }
+
+.panel { padding: 0 24px; border-radius: 18px; background: var(--panel); }
+.set { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 270px); gap: 14px 32px; align-items: center; padding: 22px 0; }
+.set + .set { border-top: 1px solid var(--hair); }
+.set.tall { grid-template-columns: minmax(0, 1fr); }
+.set h4 { font-size: 16px; line-height: 1.35; font-weight: 600; }
+.set p { margin-top: 3px; max-width: 72ch; font-size: 15px; line-height: 1.45; color: var(--soft); text-wrap: pretty; }
+.pick { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.pick label { position: relative; display: grid; align-content: start; grid-template-columns: 20px 1fr; gap: 2px 12px; padding: 16px; border-radius: 12px; background: var(--fill); box-shadow: inset 0 0 0 1.5px transparent; font-size: 15px; line-height: 1.4; cursor: pointer; transition: background-color .2s, box-shadow .2s; }
+.pick label:hover { background: var(--fill-on); }
+.pick label:has(:checked) { box-shadow: inset 0 0 0 1.5px var(--text); }
+.pick input { width: 18px; height: 18px; margin: 1px 0 0; outline: 0; }
+.pick strong { font-weight: 600; }
+.pick span { grid-column: 2; color: var(--soft); }
+select { width: 100%; min-height: 44px; padding: 0 40px 0 16px; font: 500 15px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: inherit; border: 0; border-radius: 12px; appearance: none; cursor: pointer; transition: background-color .2s; background: var(--fill) var(--arrow) right 14px center / 16px no-repeat;
+  --arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238a8a91' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E"); }
+select:hover { background-color: var(--fill-on); }
+.switch { display: flex; align-items: center; justify-content: flex-end; gap: 12px; min-height: 44px; font-size: 15px; cursor: pointer; }
+.switch input { appearance: none; flex: none; position: relative; width: 48px; height: 28px; margin: 0; border-radius: 99px; background: var(--edge); cursor: pointer; transition: background-color .25s; }
+.switch input::before { content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: var(--bg); transition: translate .35s var(--ease); }
+.switch input:checked { background: var(--text); }
+.switch input:checked::before { translate: 20px 0; }
+.switch:has(:checked) .no, .switch:not(:has(:checked)) .yes, .set:not(:has(.switch :checked)) .sub { display: none; }
+.switch span { color: var(--soft); }
+.sub { display: grid; gap: 6px; font-size: 15px; color: var(--soft); }
+.sub select { color: var(--text); }
+.panel:has(> .wire), form.set { scroll-margin: 90px; }  /* clear of the bars at the top and bottom */
+.set.wire { grid-template-columns: minmax(0, 1fr) auto; }
+.set.wire p { overflow-wrap: anywhere; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 18px 24px; margin-top: 18px; }
+.fields label { font-size: 15px; font-weight: 600; }
+.fields input { width: 100%; min-height: 44px; margin-top: 7px; padding: 0 14px; font: 500 15px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: inherit; border: 0; border-radius: 12px; background: var(--fill); box-shadow: inset 0 0 0 1px var(--edge); }
+.fields input[aria-invalid] { box-shadow: inset 0 0 0 2px var(--warn); }
+.fields p { margin-top: 6px; }
+.fields ~ p { margin-top: 18px; }
+#wire-says:empty { display: none; }
+.langs { display: flex; flex-wrap: wrap; gap: 8px; }
+.langs label { position: relative; padding: 9px 15px; border-radius: 99px; font-size: 15px; line-height: 1.35; font-weight: 500; background: var(--fill); cursor: pointer; transition: background-color .2s, color .2s; }
+.langs label:hover { background: var(--fill-on); }
+.langs label:has(:checked) { background: var(--text); color: var(--bg); }
+.langs button { min-height: 0; padding: 9px 15px; font-weight: 500; line-height: 1.35; }
+
+/* one title, opened */
+dialog { width: min(880px, calc(100vw - 48px)); max-width: none; max-height: min(760px, 84dvh); margin: 8dvh auto auto;  /* a fixed top: what is opened inside grows downwards */ padding: 0; border: 0; border-radius: 24px; color: inherit; background: var(--panel); overflow: hidden auto; overscroll-behavior: contain; }
+dialog::backdrop { background: rgb(0 0 0 / .62); }
+.inside { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 32px; padding: 28px; }
+.inside > .art { position: sticky; top: 28px; align-self: start; border-radius: 14px; }
+.inside header { display: block; position: static; padding: 6px 52px 0 0; }
+.inside header::before { content: none; }
+.inside h2 { font-size: 30px; line-height: 1.12; letter-spacing: -.024em; overflow-wrap: anywhere; }
+.inside header p { margin-top: 6px; color: var(--soft); }
+.close { position: absolute; top: 20px; right: 20px; z-index: 1; display: grid; place-content: center; width: 40px; padding: 0; background: var(--fill); color: var(--text); }
+.close:hover { background: var(--fill-on); }
+.copies { margin-top: 24px; }
+.copy + .copy { border-top: 1px solid var(--hair); }
+.copy summary, .copy .say { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 14px; align-items: center; padding: 14px 0; list-style: none; }
+.copy summary { cursor: pointer; border-radius: 8px; }
+.copy summary::-webkit-details-marker { display: none; }
+.copy strong { font-weight: 600; }
+.copy .say strong { font-size: 19px; letter-spacing: -.01em; }
+.stuck .say strong, .stuck summary .ready, .warn .say strong { color: var(--warn); }
+.copy .ready { grid-column: 1; font-size: 15px; color: var(--soft); }
+.copy .bar { grid-column: 1 / -1; margin-top: 8px; }
+.copy svg { grid-column: 2; grid-row: 1 / span 2; color: var(--soft); transition: rotate .3s var(--ease); }
+.copy[open] svg { rotate: 180deg; }
+.more { padding: 6px 0 20px; }
+.copy::details-content { height: 0; overflow: clip; transition: height .35s var(--ease), content-visibility .35s allow-discrete; interpolate-size: allow-keywords; }
+.copy[open]::details-content { height: auto; }
+dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px 20px; font-size: 15px; }
+dt { color: var(--soft); }
+dd { overflow-wrap: anywhere; }
+.act { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 20px; }
+.act p { flex-basis: 100%; }
+.act button:first-of-type { min-width: 166px; }  /* "Keep it" covers the button it replaces: a double click must not swap */
+
+#said { inset: auto auto calc(28px + env(safe-area-inset-bottom)) 50%; translate: -50% 0; max-width: calc(100vw - 32px); margin: 0; border: 0; padding: 12px 20px; border-radius: 99px; font-size: 15px; font-weight: 600; color: var(--bg); background: var(--text); pointer-events: none; }
+
+/* moving between states. The names are only given while something moves, so nothing floats above the page by accident */
+[data-moving="tab"] nav a[aria-current]::before { view-transition-name: tab; }
+[data-moving="tab"] main { view-transition-name: view; }
+[data-moving="filter"] .filter label:has(:checked)::before { view-transition-name: filter; }
+[data-moving="sheet"] dialog { view-transition-name: sheet; }
+[data-moving="sheet"] dialog .art, .from { view-transition-name: poster; }
+.away { visibility: hidden; }  /* the poster is in its opened details now, its place on the shelf stays free */
+::view-transition { pointer-events: none; }
+::view-transition-group(*) { animation-duration: .42s; animation-timing-function: var(--ease); }
+::view-transition-group(poster) { z-index: 1; }  /* above the sheet it lands on */
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: .25s; }
+::view-transition-old(view) { animation: leave .12s ease-in both; }
+::view-transition-new(view) { animation: arrive .42s .06s var(--ease) both; }
+::view-transition-new(sheet):only-child { animation: grow .42s var(--ease) both; }
+::view-transition-old(sheet):only-child { animation: shrink .12s ease-out both; }
+::view-transition-old(poster), ::view-transition-new(poster) { width: 100%; height: 100%; object-fit: cover; }
+::view-transition-old(tab), ::view-transition-new(tab), ::view-transition-old(filter), ::view-transition-new(filter) { width: 100%; height: 100%; }
+@keyframes leave { to { opacity: 0; } }
+@keyframes grow { from { opacity: 0; scale: .95; } }
+@keyframes rise { from { translate: 0 100%; } }
+@keyframes shrink { to { opacity: 0; scale: .97; } }
+
+@media (max-width: 760px) {
+  :root { --side: 18px; }
+  header { padding: 10px var(--side); }
+  h1 { margin-right: auto; }
+  header button { min-height: 40px; padding: 9px 14px; }
+  nav { position: fixed; z-index: 2; left: 0; right: 0; bottom: 0; margin: 0; gap: 6px; padding: 8px var(--side) calc(8px + env(safe-area-inset-bottom)); background: color-mix(in srgb, var(--bg) 82%, transparent); backdrop-filter: blur(20px); }
+  nav a { flex: 1; padding: 11px 8px; text-align: center; }
+  main { padding-bottom: calc(130px + env(safe-area-inset-bottom)); }
+  #said { bottom: calc(84px + env(safe-area-inset-bottom)); }
+  #strip { flex-wrap: wrap; padding: 28px 0 28px; font-size: 31px; }
+  #strip small { margin-top: 8px; font-size: 16px; }
+  body:not([data-tab="now"]) #strip { padding: 16px 0 0; font-size: 18px; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 26px 13px; }
+  .tile { font-size: 14px; }
+  .tile .ready { font-size: 13px; }
+  .shelf { grid-template-columns: repeat(auto-fill, minmax(88px, 1fr)); gap: 0 13px; }
+  section { margin-top: 52px; }
+  .page { padding-top: 28px; }
+  .page > .top { display: flex; flex-wrap: wrap; }
+  .page > .top h2 { font-size: 31px; }
+  .part { grid-template-columns: minmax(0, 1fr); margin-top: 32px; }
+  .part > h3 { position: static; padding: 0 0 8px; }
+  .panel { padding: 0 16px; }
+  .set, .pick { grid-template-columns: minmax(0, 1fr); }
+  .switch { justify-content: flex-end; flex-direction: row-reverse; }
+  ::view-transition-new(sheet):only-child { animation-name: rise; }
+  ::view-transition-old(sheet):only-child { animation: rise .24s ease-in reverse both; }
+  dialog { width: 100%; max-width: 100%; max-height: 92dvh; margin: auto 0 0; border-radius: 24px 24px 0 0; }
+  .inside { grid-template-columns: 84px minmax(0, 1fr); gap: 0 16px; padding: 20px var(--side) calc(24px + env(safe-area-inset-bottom)); }
+  .inside > div { display: contents; }
+  .inside > .art { position: relative; top: 0; border-radius: 10px; }
+  .inside header { padding: 0 48px 0 0; align-self: center; }
+  .inside h2 { font-size: 22px; }
+  .copies { grid-column: 1 / -1; margin-top: 14px; }
+}
+@media (max-width: 350px) { h1 { font-size: 0; } }  /* the icon is enough there; screen readers still read the name */
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { transition-duration: .01s !important; animation: none !important; }
+  ::view-transition-group(*) { animation: none; }
+  [data-moving="sheet"] dialog .art, .from { view-transition-name: none; }  /* the poster fades in with its sheet instead of flying */
+  ::view-transition-old(*), ::view-transition-new(*) { animation: fade .15s linear both !important; }
+  ::view-transition-old(*) { animation-direction: reverse !important; }
+  @keyframes fade { from { opacity: 0; } }
+}
+</style>
+</head>
+<body data-tab="now">
+<header>
+  <h1><img src="/icon-192.png?2" alt="" width="28" height="28">SeedPicker</h1>
+  <nav aria-label="Pages"><a href="#now">Now</a><a href="#earlier">Earlier</a><a href="#settings">Settings</a></nav>
+  <div class="actions"><button class="quiet" id="pause" disabled>Pause</button><button id="check" disabled>Check now</button></div>
+</header>
+<main>
+  <div id="strip" role="status"><div><b>Reading your downloads</b></div></div>
+  <div id="view"></div>
+  <noscript><p>This page needs JavaScript to read your downloads.</p></noscript>
+</main>
+<dialog id="sheet" aria-labelledby="sheet-name"></dialog>
+<div id="said" role="status" popover="manual"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const h = (tag, props, ...kids) => {
+  const [name, ...cls] = tag.split("."), el = document.createElement(name || "div");
+  if (cls.length) el.className = cls.join(" ");
+  for (const [k, v] of Object.entries(props || {})) k.startsWith("on") ? el.addEventListener(k.slice(2), v) : v === true ? el.setAttribute(k, "") : v !== false && v != null && el.setAttribute(k, v);
+  el.append(...kids.flat().filter(k => k || k === 0));  // text stays text: release names come from strangers
+  return el;
+};
+const icon = d => { const t = document.createElement("template"); t.innerHTML = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`; return t.content.firstChild; };
+
+let now = null, earlier = null, lost = false, away = false, tab = "now", only = "all", shown = 60, allLooking = false, allLangs = false, sure = null, opened = null;
+const open = new Set(), asked = new Map();  // opened copies, and buttons already pressed
+
+// ------------------------------------------------------------ words
+const n = (x, one, many = one + "s") => `${x} ${x === 1 ? one : many}`;
+const list = a => a.length < 2 ? a.join("") : a.slice(0, -1).join(", ") + " and " + a.at(-1);
+const appName = app => app === "radarr" ? "Radarr" : "Sonarr";
+const gb = b => b >= 1e9 ? (b / 1e9).toFixed(b < 1e10 ? 1 : 0) + " GB" : Math.round(b / 1e6) + " MB";
+const lasting = min => min < 60 ? n(Math.max(1, Math.round(min)), "minute") : min < 2880 ? n(Math.round(min / 60), "hour") : n(Math.round(min / 1440), "day");
+const hours = x => x < 1 ? n(x * 60, "minute") : n(x, "hour");
+const clock = d => d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+const picture = q => /2160|4k/i.test(q) ? "4K" : /1080/.test(q) ? "Full HD" : /720/.test(q) ? "HD" : q ? "Standard" : "Not known yet";
+const noYear = title => title.replace(/ \(\d{4}\)$/, "");
+function when(ms) {  // a clock for the next hours, then a weekday, then a date
+  const d = new Date(ms), away = ms - Date.now();
+  return away < 6e4 ? "soon" : away < 432e5 || day(ms) === "Today" ? "at " + clock(d) : "on " + d.toLocaleDateString("en-GB", away < 5184e5 ? { weekday: "long" } : { day: "numeric", month: "long" });
+}
+function day(ms) {
+  const d = new Date(ms), at = x => new Date(x).setHours(0, 0, 0, 0), back = Math.round((at(Date.now()) - at(d)) / 864e5);
+  return !back ? "Today" : back === 1 ? "Yesterday" : d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
+}
+function part(eps) {  // [[season, episode], ...] in words
+  const seasons = [...new Set(eps.map(e => e[0]))];
+  if (!eps.length) return "";
+  if (seasons.length > 1) return `Seasons ${list(seasons)}`;
+  const s = seasons[0] ? `Season ${seasons[0]}` : "Specials";
+  return eps.length > 4 ? `${s}, ${eps.length} episodes` : `${s}, episode${eps.length > 1 ? "s" : ""} ${list(eps.map(e => e[1]))}`;
+}
+const WHY = { stalled: "It replaced one that got stuck.", upgrade: "A better copy of one you already have.", "you asked": "You asked for a different one.", "seerr request": "Somebody asked for it in Seerr.", missing: "It was missing from your library." };
+const FAILED = "qBittorrent stopped with an error. Often the disk is full or a drive is missing. Fix that, then press start in qBittorrent.";
+const isStuck = d => d.still >= 2 * now.round_minutes && (d.state === "downloading" || d.state === "starting");
+const percent = d => ["blocked", "finishing"].includes(d.state) ? 100 : d.size ? (d.size - d.left) / d.size * 100 : 0;
+
+function describe(d) {  // -> [short words, 0 a time / 1 a state / 2 worth a look, the sentence]
+  const pct = Math.floor(percent(d)), left = d.ready ? (Date.parse(d.ready) - Date.now()) / 6e4 : 0;
+  if (d.state === "failed") return ["Needs your help", 2, FAILED];
+  if (d.state === "blocked") return ["Needs your help", 2, `It is downloaded, but ${appName(d.app)} cannot tell what it is. Open ${appName(d.app)}, then Activity, to add it by hand.`];
+  if (isStuck(d)) {
+    const limit = now.settings.STUCK_HOURS;
+    return ["Stuck", 2, d.still >= limit * 60 ? "Gets swapped in the next round." : `Gets swapped in about ${lasting(limit * 60 - d.still)}.`];
+  }
+  if (d.state === "finishing") return ["Almost there", 1, "Downloaded. It is being added to your library."];
+  if (d.state === "starting") return ["Starting", 1, "Looking for people who share it."];
+  if (d.state === "paused") return ["Paused", 1, `Paused in qBittorrent at ${pct}%.`];
+  if (d.state === "waiting") return ["Waiting", 1, "It starts when another one is done."];
+  if (d.state === "offline") return ["Waiting", 1, "qBittorrent is not answering."];
+  const size = `${pct}% of ${gb(d.size)}.`;
+  if (left <= 0 || left > 20160) return ["Slow", 1, `${size} Barely moving right now.`];  // "ready in July" helps nobody
+  return ["Ready " + when(Date.parse(d.ready)), 0, size + (left > 2880 ? " Very slow right now." : "")];
+}
+
+// ------------------------------------------------------------ talking to SeedPicker
+async function post(body) {
+  try {
+    const r = await fetch("/do", { method: "POST", headers: { "Content-Type": "application/json", "X-SeedPicker": "page" }, body: JSON.stringify(body) });
+    if (!r.ok) throw r.status;
+    clearTimeout(timer); timer = setTimeout(refresh, 2500);
+    return await r.json();
+  } catch { say("That did not work. Try again in a moment."); return null; }
+}
+let quiet;
+function say(text) {  // a popover, so it also shows above an opened title
+  const el = $("said");
+  if (el.matches(":popover-open")) el.hidePopover();
+  el.showPopover(); el.textContent = text;
+  el.animate([calm.matches ? { opacity: 0 } : { opacity: 0, translate: "-50% 16px" }, {}], { duration: 350, easing: EASE });
+  clearTimeout(quiet); quiet = setTimeout(() => el.animate([{}, { opacity: 0 }], 200).onfinish = () => el.hidePopover(), 3000);
+}
+const read = async path => { const r = await fetch(path); if (!r.ok) throw r.status; return r.json(); };
+let before = "", known = "", timer;
+async function refresh() {
+  try {
+    now = await read("/now"); lost = away = false;
+    if (tab === "settings" && !links) look();
+  } catch (e) { lost = true; away = e === 403; if (!now) $("view").replaceChildren(); }  // no empty boxes for something that may not come
+  const is = lost ? known : now.decided + now.down + now.downloads.map(d => d.download).sort();  // the past only changes when this does
+  if (is !== known) read("/earlier").then(e => { earlier = e; known = is; update(); }, () => {});
+  update();
+  clearTimeout(timer);
+  if (!document.hidden) timer = setTimeout(refresh, lost || now.working ? 1e4 : 6e4);  // Radarr and Sonarr look at qBittorrent once a minute, so asking more often shows nothing new
+}
+function update() {
+  const is = JSON.stringify([{ ...now, time: 0 }, !!earlier, earlier?.downloads[0], lost, new Date().getMinutes()]);
+  if (is === before || tab === "settings" && $("view").querySelector(".set")) return head();
+  before = is;
+  draw();
+}
+async function set(change, words = "Saved") {
+  if (!await post({ do: "settings", set: change })) return draw();
+  Object.assign(now.settings, change); say(words);
+  tab === "settings" ? head() : draw();  // a control that was just used already shows its new state
+}
+
+// ------------------------------------------------------------ moving
+const EASE = "cubic-bezier(.16, 1, .3, 1)", calm = matchMedia("(prefers-reduced-motion: reduce)");
+let moving;  // the latest transition: one that was cut short must not tidy up after the next
+function smooth(kind, change) {
+  if (!document.startViewTransition || document.hidden) { change(); return lift(); }
+  document.documentElement.dataset.moving = kind;
+  const t = moving = document.startViewTransition(change);
+  t.ready.catch(() => {});  // a newer one took over
+  t.finished.finally(() => { if (moving === t) { delete document.documentElement.dataset.moving; lift(); } });
+}
+function lift(art) {  // names the one poster that flies
+  document.querySelectorAll(".from").forEach(e => e.classList.remove("from"));
+  art?.classList.add("from");
+}
+function arrange(grid, tiles) {  // what stays glides to its new place
+  const was = new Map([...grid.children].map(e => [e, e.getBoundingClientRect()]));
+  for (const e of was.keys()) if (!tiles.includes(e)) e.remove();
+  tiles.forEach((e, i) => { if (grid.children[i] !== e) grid.insertBefore(e, grid.children[i] || null); });
+  if (!calm.matches) for (const [e, a] of was) {
+    const b = e.isConnected && e.getBoundingClientRect();
+    if (b && (a.x !== b.x || a.y !== b.y)) e.animate([{ translate: `${a.x - b.x}px ${a.y - b.y}px` }, { translate: "0 0" }], { duration: 600, easing: EASE });
+  }
+}
+const fill = (el, pct) => { el.style.translate = `${Math.min(100, pct) - 100}% 0`; };
+
+// ------------------------------------------------------------ the sentence on top
+const library = () => now.connected.some(a => a === "radarr" || a === "sonarr");
+function head() {
+  document.body.dataset.tab = tab;
+  document.querySelectorAll("nav a").forEach(a => a.hash === "#" + tab ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
+  const [text, small, kind, button] = sentence(), was = $("strip").dataset.is, is = JSON.stringify([text, [small].flat().map(x => x?.textContent || x), kind, !!button]);
+  if (was !== is) {
+    $("strip").dataset.is = is; $("strip").className = kind || "";
+    $("strip").replaceChildren(h("div", null, h("b", null, text), small && h("small", null, small)), button || "");
+    if (was) $("strip").animate([{ opacity: 0 }, {}], 300);
+  }
+  if (!now) return;
+  $("pause").hidden = $("check").hidden = now.settings.PAUSED || !library(); $("pause").disabled = false;
+  $("check").disabled = now.working; $("check").setAttribute("aria-busy", now.working); $("check").textContent = now.working ? "Checking" : "Check now";
+}
+function sentence() {
+  if (away) return ["SeedPicker only answers at home", "It has no login, so it shows nothing to the internet or at an address it does not know. Open it with your server's home IP address"
+    + (/[a-z]$/i.test(location.hostname) ? `, or start SeedPicker with PAGE_HOST set to ${location.hostname}.` : "."), "note"];
+  if (lost) return ["SeedPicker is not answering", "This page keeps trying. If it stays like this, check that the app is running.", "off"];
+  if (!now) return ["Reading your downloads"];
+  const s = now.settings, d = now.downloads, blocked = d.filter(x => x.state === "blocked" || x.state === "failed"), stuck = d.filter(isStuck).length;
+  const swapped = (earlier?.downloads || []).filter(x => x.result === "stalled" && Date.now() - Date.parse(x.end) < 864e5).length;
+  const rest = now.resting && !s.PAUSED ? "A search site asked for a break, so new searches wait up to an hour. " : now.dry_run ? "Test mode is on: nothing is really downloaded or deleted. " : now.low_disk ? "The disk is nearly full, so better copies have to wait. " : "";
+  if (s.PAUSED) return ["SeedPicker is paused", "Running downloads continue, but nothing is searched, picked or swapped.", "off", h("button", { onclick: () => set({ PAUSED: false }, "Running again") }, "Start again")];
+  if (!library()) return ["Connect your apps to begin", "SeedPicker finds them by itself. From then on it chooses the copies instead of Radarr and Sonarr, and qBittorrent may run more downloads at once.", "",
+    !wire && h("button", { onclick: e => connectAll(e.currentTarget) }, "Connect my apps")];
+  if (now.down.length) return [`${list(now.down.map(appName))} ${now.down.length > 1 ? "are" : "is"} not answering`, `${now.down.includes("sonarr") ? now.down.length > 1 ? "Films and shows are" : "Shows are" : "Films are"} missing from this page until then. If it stays like this, check that ${now.down.length > 1 ? "they are" : appName(now.down[0]) + " is"} running.`, "note"];
+  if (!now.connected.includes("qbit")) return ["qBittorrent is not connected", "Until it is, stuck downloads are left alone.", "note", tab === "now" && h("button", { onclick: () => { location.hash = "settings"; } }, "Open Settings")];
+  if (now.offline) return ["qBittorrent is not answering", "Downloads are left alone until it is back.", "note"];
+  if (blocked.length) return [`${blocked.length === 1 ? noYear(blocked[0].title) + " needs" : n(blocked.length, "download") + " need"} your help`, (blocked.length === 1 || blocked.every(x => x.state === "failed") ? describe(blocked[0])[2] + " " : "") + rest, "note"];
+  if (!d.length) return ["Nothing to download right now", rest || "Ask for a film or a show in Seerr, or wait for a new episode, and it appears here."];
+  const next = inOrder().find(x => !describe(x)[1]);
+  return [`${n(d.length, "download")} on the way`, [next && `Next up is ${noYear(next.title)}, ${describe(next)[0].toLowerCase()}. `,
+    rest, stuck ? `${stuck} ${stuck === 1 ? "is stuck and gets swapped on its own" : "are stuck and get swapped on their own"}.`
+    : swapped && [`${n(swapped, "download")} got stuck in the last day and ${swapped > 1 ? "were" : "was"} swapped. `, h("a", { href: "#earlier", onclick: () => { only = "problems"; } }, "See what happened")]].flat().filter(Boolean)];
+}
+
+// ------------------------------------------------------------ now
+const rank = d => d.state === "blocked" || d.state === "failed" ? 0 : d.state === "finishing" ? 1 : isStuck(d) ? 3 : describe(d)[1] ? 4 : 2 + Math.max(0, Date.parse(d.ready) - now.time * 1000) / 1e13;  // what arrives next leads
+const inOrder = () => [...now.downloads].sort((a, b) => rank(a) - rank(b) || a.title.localeCompare(b.title));
+const byTitle = (all, mark = "") => { const g = new Map(); for (const d of all) { const k = mark + d.app + d.id; g.has(k) ? g.get(k).push(d) : g.set(k, [d]); } return g; };
+const groups = () => byTitle(inOrder());
+function art(d, big) {
+  const img = h("img", { src: `/poster/${d.app}/${d.id}`, alt: "", onerror: () => img.replaceWith(big ? h("span.none", null, noYear(d.title)) : "") });
+  if (!img.complete) img.addEventListener("load", () => img.animate([{ opacity: 0 }, {}], 250));  // one that is already on the page shows at once
+  return h("span.art", null, img);
+}
+
+const tiles = new Map(), grid = h(".grid"), below = h("div"), nowView = h("div", null, grid, below);
+function tile([key, g]) {
+  let el = tiles.get(key);
+  if (!el) {
+    tiles.set(key, el = h("button.tile.new", { "data-f": key, "aria-haspopup": "dialog", onclick: () => show(key), onanimationend: () => el.classList.remove("new") },
+      art(g[0], true), h("span.bar", null, h("i")), h("span.name"), h("span.ready")));
+    el.style.setProperty("--i", Math.min(tiles.size, 14));
+    if (!calm.matches) el.querySelector("i").animate([{ translate: "-100% 0" }, {}], { duration: 1200, delay: 150, easing: EASE, fill: "backwards" });
+  }
+  const [first, kind] = describe(g[0]), words = g.length > 1 ? first.replace("Ready", "Next one") : first, stuck = g.filter(isStuck).length, size = g.reduce((x, d) => x + d.size, 0);
+  const pct = kind === 2 || !size ? percent(g[0]) : g.reduce((x, d) => x + d.size * percent(d) / 100, 0) / size * 100;
+  el.classList.toggle("warn", kind === 2); el.classList.toggle("stuck", isStuck(g[0]));
+  el.querySelector(".name").textContent = noYear(g[0].title); el.querySelector(".ready").replaceChildren(words, stuck && g.length > 1 ? h("mark", null, `, ${stuck}\u00a0stuck`) : "");
+  el.querySelector(".count")?.remove();
+  if (g.length > 1) el.querySelector(".art").append(h("span.count", null, String(g.length)));
+  el.setAttribute("aria-label", `${noYear(g[0].title)}, ${g.length > 1 ? n(g.length, "download") + ", " : ""}${stuck && g.length > 1 ? `${stuck} stuck, ` : ""}${words}, ${Math.floor(pct)}% done`);
+  fill(el.querySelector("i"), pct);
+  return el;
+}
+function drawNow() {
+  const all = groups();
+  for (const key of tiles.keys()) if (!all.has(key)) tiles.delete(key);  // after this it is only in the page until arrange() takes it out
+  arrange(grid, [...all].map(tile));
+  const seen = new Set(), done = (earlier?.downloads || []).filter(d => d.result === "finished" && !seen.has(d.app + d.id) && seen.add(d.app + d.id)).slice(0, 14);
+  const wanted = [...byTitle(now.looking, "?")], look = allLooking ? wanted : wanted.slice(0, 6), rest = wanted.length - look.length;
+  below.replaceChildren(...!library() ? [] : [
+    ...done.length ? [h("section", null, h(".top", null, h("h2", null, "Just added"), h("a", { href: "#earlier", onclick: () => { only = "all"; } }, "See everything")),
+      h(".shelf", null, done.map(d => h("article", null, art(d), h("h3", null, noYear(d.title)), h("p", null, d.episodes.length > 0 && (d.episodes[0][0] ? `Season ${d.episodes[0][0]}, ` : "Special, "), day(d.at) === "Today" ? clock(new Date(d.at)) : day(d.at).split(" ")[0])))))] : [],
+    h("section", null, h(".top", null, h("h2", null, "Still looking for")),
+      look.length ? h(".lines", null, look.map(looking)) : h("p.empty", null, now.unsearched ? "Nothing has been searched for yet." : "Nothing is missing from your library."),
+      rest > 0 && h("button.quiet.after", { onclick: () => { allLooking = true; draw(); } }, `Show ${rest} more`),
+      !rest && now.later > 0 && h("p.empty.after", null, `${n(now.later, "more film or season", "more films and seasons")} ${now.later === 1 ? "comes" : "come"} after these.`),
+      now.unsearched > 0 && h("p.empty.after", null, `${n(now.unsearched, "more film or season", "more films and seasons")} ${now.unsearched === 1 ? "waits" : "wait"} for a first search. They are done a few at a time, so the search sites do not block you.`))]);
+  return nowView;
+}
+function looking([key, g]) {
+  const x = g[0], name = noYear(x.title.replace(/ S\d+$/, "")), tries = Math.max(...g.map(y => y.tries)), busy = asked.get(key) === tries;
+  const seasons = x.season === null ? "" : `Season${g.length > 1 ? "s" : ""} ${list(g.map(y => y.season).sort((a, b) => a - b))}. `;
+  return h("article.line", null, art(x), h("div", null, h("h3", null, name),
+      h("p", null, `${seasons}${now.settings.PAUSED ? "Paused" : `Next try ${when(x.next * 1000)}`}, ${n(tries, "try", "tries")} so far.`)),
+    h("button.quiet", { disabled: busy, "data-f": key, "aria-label": `Search again for ${name}`, onclick: async () => {
+      const sent = await Promise.all(g.map(y => post({ do: "search", app: y.app, id: y.id, season: y.season })));
+      if (sent.every(Boolean)) { asked.set(key, tries); say(`Searching for ${name}`); }
+      draw();
+    } }, busy ? "Searching" : "Search again"));
+}
+
+// ------------------------------------------------------------ one title, opened
+const shelf = key => tiles.get(key)?.querySelector(".art");
+function show(key) {
+  opened = key; lift(shelf(key));
+  smooth("sheet", () => { lift(); shelf(key)?.classList.add("away"); drawSheet(); $("sheet").showModal(); $("sheet").scrollTop = 0; });
+}
+function hide() {
+  const key = opened;
+  opened = sure = null;
+  smooth("sheet", () => { $("sheet").close(); shelf(key)?.classList.remove("away"); lift(shelf(key)); document.querySelector(`[data-f="${CSS.escape(key)}"]`)?.focus({ preventScroll: true }); });
+}
+function drawSheet() {
+  const g = groups().get(opened);
+  if (!g) return hide();  // it finished, or was swapped
+  const old = $("sheet").querySelector(".art"), f = g[0], year = f.title.match(/\((\d{4})\)$/)?.[1];
+  const eps = g.length > 1 ? n(g.length, "download") : part(f.episodes);
+  $("sheet").replaceChildren(h("button.close", { "aria-label": "Close", "data-f": "close", onclick: hide }, icon("M4 4l8 8M12 4l-8 8")),
+    h(".inside", null, old && $("sheet").dataset.of === opened ? old : art(f, true), h("div", null, h("header", null, h("h2", { id: "sheet-name" }, noYear(f.title)), h("p", null, [year, eps].filter(Boolean).join(", "))), h(".copies", null, g.map(d => copy(d, g.length === 1))))));
+  $("sheet").dataset.of = opened;
+}
+function copy(d, alone) {
+  const key = d.app + d.download, [words, kind, text] = describe(d), busy = asked.has(key), cls = isStuck(d) ? ".stuck" : kind === 2 ? ".warn" : "";
+  const act = busy ? h("p", null, "Swapping it. This can take a minute.")
+    : sure === key ? [h("p", null, "This copy is deleted and never picked again. Go ahead?"),
+        h("button.quiet", { "data-f": key + "no", onclick: () => { sure = null; draw(key + "try"); } }, "Keep it"),
+        h("button", { "data-f": key + "yes", onclick: async () => { sure = null; if (await post({ do: "swap", app: d.app, download: d.download })) { asked.set(key, 1); say("Looking for a different one"); } draw("close"); } }, "Yes, swap it")]
+    : h("button.quiet", { "data-f": key + "try", onclick: () => { sure = key; draw(key + "no"); } }, "Try a different one");
+  const line = h("i"), bar = h(".bar", { "aria-hidden": "true" }, line); fill(line, percent(d));
+  const more = h(".more", null, h("dl", null,
+    isStuck(d) && [h("dt", null, "Stuck for"), h("dd", null, lasting(d.still))],
+    h("dt", null, "Copy"), h("dd", null, d.release || "Not known yet"),
+    h("dt", null, "Picture"), h("dd", null, picture(d.quality)),
+    h("dt", null, "Size"), h("dd", null, d.size ? gb(d.size) : "Not known yet"),
+    d.why && [h("dt", null, "Why"), h("dd", null, WHY[d.why] || d.why)]), h(".act", null, act));
+  if (alone) return h(".copy" + cls, null, h(".say", null, h("strong", null, words), h("span.ready", null, text), bar), more);
+  const el = h("details.copy" + cls, { open: open.has(key) }, h("summary", { "data-f": key }, h("strong", null, part(d.episodes) || "The whole film"), h("span.ready", null, `${words}. ${text}`), icon("M4 6l4 4 4-4"), bar), more);
+  el.addEventListener("toggle", () => { el.open ? open.add(key) : open.delete(key); });
+  return el;
+}
+$("sheet").addEventListener("cancel", e => { e.preventDefault(); hide(); });
+$("sheet").addEventListener("click", e => { if (e.target === $("sheet")) hide(); });  // the dark around it
+
+// ------------------------------------------------------------ earlier
+function ended(d) {
+  const took = (Date.parse(d.end) - Date.parse(d.start)) / 6e4;
+  return d.result === "finished" ? [`In your library.${d.count > 1 ? "" : ` Took ${lasting(took)}.`} ${d.why === "stalled" || d.why === "upgrade" ? WHY[d.why] : ""}`]
+    : d.result === "stalled" ? [h("mark", null, "Stuck."), " It stopped moving, so it was deleted and another copy was picked."]
+    : d.result === "swapped" ? [h("mark", null, "Swapped."), " You asked for a different one."]
+    : d.result === "failed" ? [h("mark", null, "Did not work."), " It was deleted and is not picked again."]
+    : d.result === "removed" ? ["Taken off the list by hand."]
+    : [`No longer downloading. ${appName(d.app)} does not say how it ended.`];
+}
+function past() {
+  if (!earlier) return [];
+  const out = [], rows = earlier.downloads.filter(d => only === "all" || !["finished", "removed", "gone"].includes(d.result));
+  for (const d of rows) {  // ten episodes of one show in a row are one line
+    const last = out.at(-1);
+    if (last && last.app === d.app && last.id === d.id && last.result === d.result && day(last.at) === day(d.at)) {
+      last.episodes = [...last.episodes, ...d.episodes].sort((a, b) => a[0] - b[0] || a[1] - b[1]); last.count++;
+    } else out.push({ ...d, count: 1 });
+  }
+  if (!out.length) return [h("p.empty.after", null, only === "problems" ? "No problems. Every download you can see here went well." : "No downloads yet. They are listed here once they are finished.")];
+  const el = [];
+  let box, name;
+  for (const d of out.slice(0, shown)) {
+    if (day(d.at) !== name) { name = day(d.at); box = h("div"); el.push(h("section.part", null, h("h3", null, name), box)); }
+    box.append(h("article.line", null, art(d), h("div", null, h("h3", null, noYear(d.title)), h("p", null, d.episodes.length > 0 && part(d.episodes) + ". ", ...ended(d))), h("time", null, d.end ? clock(new Date(d.end)) : "Unclear")));
+  }
+  if (out.length > shown) el.push(h("button.quiet.after", { onclick: () => { shown += 60; draw(); } }, "Show more"));
+  return el;
+}
+const drawEarlier = () => h(".page", null, h(".top", null, h("h2", null, "Earlier"),
+  h(".filter", { role: "radiogroup", "aria-label": "Show" }, [["all", "Everything"], ["problems", "Only problems"]].map(([v, t]) =>
+    h("label", null, h("input", { type: "radio", name: "only", "data-f": "only" + v, checked: only === v, onchange: () => smooth("filter", () => { only = v; shown = 60; draw("only" + v); }) }), t)))),
+  ...past());
+
+// ------------------------------------------------------------ settings
+function choice(key, label, words) {
+  const v = now.settings[key], all = [...new Set([...now.choices[key], v])].sort((a, b) => a - b);
+  return h("select", { "data-f": key, "aria-label": label, onchange: e => set({ [key]: Number(e.target.value) }) }, all.map(x => h("option", { value: x, selected: x === v }, words(x))));
+}
+const WIRES = {  // what it does, its usual port, where its key is, that page, what else connecting changes
+  radarr: ["Radarr", "Looks after your films.", 7878, "In Radarr it is under Settings, General.", "/settings/general", "Radarr stops picking copies by itself, so SeedPicker makes every choice."],
+  sonarr: ["Sonarr", "Looks after your shows.", 8989, "In Sonarr it is under Settings, General.", "/settings/general", "Sonarr stops picking copies by itself, so SeedPicker makes every choice."],
+  qbit: ["qBittorrent", "Does the downloading.", 8080, "Only when qBittorrent asks for a login. It is in its options, under WebUI.", "/", "qBittorrent gets room for at least 24 downloads at once, so stuck ones do not hold up the rest."],
+  seerr: ["Seerr", "Where people ask for films and shows.", 5055, "In Seerr it is under Settings, General.", "/settings/main", "Seerr passes every approved request on to SeedPicker and leaves the searching to it."] };
+let links = null, wire = null;  // how each is doing, and the one being filled in
+const wires = h(".panel");  // one element for good: what is being typed survives a redraw
+async function look() { links = (await post({ do: "connections", host: location.hostname }))?.connections || links; if (!wire) drawWires(); }
+let all = false;  // a round that connects everything, asking only for the keys it cannot get by itself
+const ORDER = ["seerr", "radarr", "sonarr", "qbit"];  // with Seerr's key the others need none
+async function connectAll(button) {
+  const had = links || {};
+  button.disabled = true; button.textContent = "Looking for them"; location.hash = "settings";
+  if (await post({ do: "connect", rest: true, host: location.hostname, me: location.origin })) { all = true; await connected(undefined, had); }
+  button.disabled = false; button.textContent = "Connect my apps";
+}
+async function connected(app, had = links) {
+  await look(); refresh();
+  const fresh = Object.keys(WIRES).filter(a => links?.[a].url && (a === app || !had[a]?.url));
+  if (fresh.length) say(`${list(fresh.map(a => WIRES[a][0]))} ${fresh.length > 1 ? "are" : "is"} connected`);
+  next(app);
+}
+function next(app) {
+  const i = ORDER.indexOf(app), one = all && (ORDER.slice(i + 1).find(a => links?.[a].found) || i < 1 && links && !links.radarr.url && !links.sonarr.url && "radarr");
+  all = !!one;
+  smooth("wire", () => { wire = one || null; drawWires(one ? links[one].found ? "key" : "url" : app && "wire-" + app); });
+}
+function drawWires(focus) {
+  wires.replaceChildren(...Object.keys(WIRES).map(app => app === wire ? wireForm(app) : wireRow(app)));
+  if (focus) {
+    wires.querySelector(`[data-f="${focus}"]`)?.focus({ preventScroll: true });
+    (wires.querySelector("form") || wires).scrollIntoView({ block: "nearest" });  // the next question can be below the edge of the screen
+  }
+  head();
+}
+function wireRow(app) {
+  const [name, does] = WIRES[app], l = links?.[app];
+  const state = !l ? "Checking it now." : l.why ? [h("mark", null, "Not working."), " " + l.why] : l.url ? `Connected at ${l.url.replace("http://", "")}.` : l.arrives ? "Not connected here, but its requests do arrive." : l.found ? `Found at ${l.found.replace("http://", "")}, ready to connect.` : "Not connected.";
+  const el = setting(name, [does + " ", state].flat(), h("button.quiet", { disabled: !l, "data-f": "wire-" + app, "aria-label": `${l?.url ? "Change" : "Connect"} ${name}`,
+    onclick: () => smooth("wire", () => { wire = app; drawWires(l.found ? "key" : "url"); }) }, l?.url ? "Change" : "Connect"));
+  el.classList.add("wire");
+  return el;
+}
+function wireForm(app) {
+  const [name, does, port, where, page, also] = WIRES[app], l = links[app];
+  const field = (id, label, value, help) => { const box = h("input", { "data-f": id, value, inputmode: id === "url" && "url", autocomplete: "off", autocapitalize: "off", spellcheck: "false", "aria-describedby": `${id}-help wire-says` });
+    return [box, h("div", null, h("label", null, label, box), h("p", { id: id + "-help" }, help))]; };
+  const [url, urlBox] = field("url", "Address", l.url || l.found, l.found ? "Found it for you." : `The one you open ${name} with, like http://${location.hostname}:${port}.`);
+  const [key, keyBox] = field("key", "API key", "", l.key ? "One is saved. Leave this empty to keep it." : [where, l.found && [" ", h("a", { href: `http://${location.hostname}:${new URL(l.found).port}${page}`, target: "_blank", rel: "noopener" }, `Open ${name}`)]].flat());
+  const says = h("p", { id: "wire-says", role: "alert" }), send = h("button", null, "Connect");
+  let replace = false;
+  const oops = (why, box) => { says.replaceChildren(h("mark", null, "Not connected."), " " + why); box.setAttribute("aria-invalid", "true"); box.focus(); };
+  return h("form.set.tall", { novalidate: true, "aria-label": `Connect ${name}`, oninput: () => { replace = false; send.textContent = "Connect"; }, onsubmit: async e => {
+    e.preventDefault();
+    if (send.disabled) return;
+    for (const box of [url, key]) box.removeAttribute("aria-invalid");
+    says.replaceChildren(); send.disabled = true; send.textContent = "Connecting";
+    const a = await post({ do: "connect", app, url: url.value, key: key.value, host: location.hostname, me: location.origin, replace, rest: all });
+    if (a?.ok) return connected(app);
+    replace = !!a?.taken; send.disabled = false; send.textContent = replace ? "Replace it" : "Connect";
+    if (a) oops(a.why, replace ? send : /API key/.test(a.why) ? key : url);
+  } }, h("div", null, h("h4", null, name), h("p", null, does, all && app === "seerr" && !links.radarr.url && !links.sonarr.url && " It knows the keys of Radarr and Sonarr, so this one key connects them too."), h(".fields", null, urlBox, keyBox), says, h("p", null, "Connecting also changes one thing. " + also)),
+    h(".act", null, send, h("button.quiet", { type: "button", onclick: () => next(app) }, all ? "Skip" : "Cancel")));
+}
+const light = () => document.documentElement.classList.contains("light");
+const setting = (title, help, ...control) => h("div.set", null, h("div", null, h("h4", null, title), h("p", null, help)), h("div", null, ...control));
+const tall = (...a) => { const el = setting(...a); el.classList.add("tall"); return el; };
+const toggle = (label, f, on, yes, no, change) => h("label.switch", null, h("span.yes", null, yes), h("span.no", null, no), h("input", { type: "checkbox", role: "switch", "aria-label": label, "data-f": f, checked: on, onchange: e => change(e.target.checked) }));
+function drawSettings() {
+  const s = now.settings, fast = s.AVG_MODE === "seeders";
+  const mode = (v, title, help) => h("label", null, h("input", { type: "radio", name: "mode", "data-f": "mode" + v, checked: fast === (v === "seeders"), onchange: () => set({ AVG_MODE: v }) }), h("strong", null, title), h("span", null, help));
+  const spoken = [...now.choices.SPOKEN].sort((a, b) => s.SPOKEN.includes(b) - s.SPOKEN.includes(a));  // chosen ones first
+  const group = (name, ...sets) => h("section.part", null, h("h3", null, name), h(".panel", null, ...sets));
+  return h(".page", null, h(".top", null, h("h2", null, "Settings")),
+    h("section.part", null, h("h3", null, "Connections"), wires),
+    group("Choosing a copy",
+      tall("Which copy should it pick?", "A film can have dozens of copies, from tiny to huge. This decides which one you get.",
+        h(".pick", { role: "radiogroup", "aria-label": "Which copy should it pick?" },
+          mode("median", "A balanced one", "The middle size among the most shared copies. Good picture, no huge files."),
+          mode("seeders", "The quickest one", "The copy most people share, whatever its size."))),
+      setting("How many copies should it compare?", "It lists the most shared copies first, then compares this many of them.", choice("TOP_N", "How many copies should it compare?", x => n(x, "copy", "copies"))),
+      tall("Which languages do you watch in?", "Copies in other languages are skipped. A title's own original language is always fine.",
+        h(".langs", { role: "group", "aria-label": "Which languages do you watch in?" }, (allLangs ? spoken : spoken.filter(l => s.SPOKEN.includes(l))).map(l => h("label", null, h("input", { type: "checkbox", "data-f": l, checked: s.SPOKEN.includes(l),
+          onchange: e => { const next = now.choices.SPOKEN.filter(x => x === l ? e.target.checked : s.SPOKEN.includes(x)); if (next.length) return set({ SPOKEN: next }); e.target.checked = true; say("Keep at least one language"); } }), l)),
+          !allLangs && h("button.quiet", { onclick: () => { allLangs = true; draw(spoken.find(l => !s.SPOKEN.includes(l))); } }, "Add a language"))),
+      setting("Swap poor copies for better ones?", "When this is on, it checks your library little by little, and keeps the old file in the recycle bin.",
+        toggle("Swap poor copies for better ones?", "up", s.UPGRADE_HOURS > 0, "Yes", "No", on => set({ UPGRADE_HOURS: on ? 6 : 0 })),
+        h(".sub", null, "A copy is poor when it is below", choice("POOR_BELOW", "A copy is poor when it is below", x => ({ 480: "DVD quality (480p)", 720: "HD (720p)", 1080: "Full HD (1080p)" })[x] || `${x}p`),
+          "Only while the disk has at least", choice("MIN_FREE_GB", "Only while the disk has at least", x => `${x >= 1000 ? x / 1000 + " TB" : x + " GB"} free`)))),
+    group("Waiting and tidying up",
+      setting("When should a stuck download be swapped?", "If it has hardly moved for this long, it is deleted and another copy is picked.", choice("STUCK_HOURS", "When should a stuck download be swapped?", x => `After ${hours(x)}`)),
+      setting("When should it try again?", "For something it could not find. It waits longer after every try, up to a day. New episodes are tried every hour.", choice("SWEEP_HOURS", "When should it try again?", x => `First after ${hours(x)}`)),
+      setting("When should a finished download be deleted?", "Until then, other people can copy it from you. The copy in your library always stays.", choice("SHARE_DAYS", "When should a finished download be deleted?", x => x ? `After sharing it for ${n(x, "day")}` : "Never, keep sharing it"))),
+    group("This page",
+      setting("Keep this page dark?", "This is remembered for the browser you are using now.",
+        toggle("Keep this page dark?", "look", !light(), "Yes", "No", on => { smooth("look", () => document.documentElement.classList.toggle("light", !on)); localStorage.look = on ? "dark" : "light"; }))));
+}
+
+// ------------------------------------------------------------ drawing
+function draw(focus) {
+  head();
+  if (!now) return;
+  if (!focus && !getSelection().isCollapsed) return;  // do not pull a name away while it is being copied
+  const at = focus || document.activeElement?.dataset?.f, view = { now: drawNow, earlier: drawEarlier, settings: drawSettings }[tab]();
+  if ($("view").firstChild !== view) $("view").replaceChildren(view);
+  if (opened) drawSheet();
+  if (at && document.activeElement?.dataset?.f !== at) document.querySelector(`[data-f="${CSS.escape(at)}"]`)?.focus({ preventScroll: true });
+}
+function go() {
+  tab = ["earlier", "settings"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "now";
+  document.title = tab === "now" ? "SeedPicker" : `${tab[0].toUpperCase() + tab.slice(1)}, SeedPicker`;
+  draw(); scrollTo(0, 0);
+  if (tab === "settings" && now) look();  // else refresh() does, once it knows it is let in
+}
+$("pause").onclick = () => set({ PAUSED: true }, "Paused");
+$("check").onclick = async () => { if (await post({ do: "check" })) { now.working = true; head(); say("Checking everything now"); } };
+addEventListener("hashchange", () => { if (opened) hide(); smooth("tab", go); });
+document.addEventListener("visibilitychange", () => document.hidden ? clearTimeout(timer) : refresh());
+drawWires();
+$("view").append(h(".grid", null, Array.from({ length: 14 }, () => h(".tile.ghost", null, h("span.art")))));
+go();
+refresh();
+</script>
+</body>
+</html>
